@@ -1,0 +1,761 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+import uuid
+from collections.abc import Iterable
+from typing import Any
+
+from .clock import Clock, SystemClock, iso_now
+from .errors import (
+    CrossTaskReferenceError,
+    DuplicateRelation,
+    DuplicateRelationship,
+    EvidenceNotFound,
+    IdempotencyConflict,
+    IntegrityViolation,
+    InvalidTransition,
+    InvalidRelationshipChange,
+    ItemNotFound,
+    MissingEvidenceOrReason,
+    TaskNotFound,
+    RelationshipNotFound,
+    ValidationError,
+    VersionConflict,
+)
+from .models import ItemStatus, ItemType, RelationshipType, ReplayResult, Snapshot, TransitionProposal
+from .storage import SQLiteStore
+from .transitions import FINAL_REQUIRING_SUPPORT, validate_transition
+
+
+def _json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def _loads(value: str) -> Any:
+    try:
+        return json.loads(value)
+    except (json.JSONDecodeError, TypeError, UnicodeDecodeError) as exc:
+        raise IntegrityViolation("invalid stored JSON") from exc
+
+
+def _request_hash(value: Any) -> str:
+    return hashlib.sha256(_json(value).encode("utf-8")).hexdigest()
+
+
+def _new_id() -> str:
+    return str(uuid.uuid4())
+
+
+class ReasoningStateManager:
+    def __init__(self, store: SQLiteStore, clock: Clock | None = None) -> None:
+        self.store = store
+        self.clock = clock or SystemClock()
+
+    def create_task(self, *, idempotency_key: str, title: str) -> dict[str, Any]:
+        self._require_key(idempotency_key)
+        title = self._text(title, "title")
+        request = {"title": title}
+        with self.store.transaction() as conn:
+            old = self._idempotent(conn, "create_task", idempotency_key, request)
+            if old is not None:
+                return old
+            now = iso_now(self.clock)
+            task_id = _new_id()
+            task = {"task_id": task_id, "title": title, "status": "ACTIVE", "created_at": now, "updated_at": now, "last_event_seq": 1}
+            conn.execute("INSERT INTO tasks VALUES (?, ?, ?, ?, ?, ?)", tuple(task.values()))
+            self._insert_event(conn, task_id, 1, "TASK", task_id, "TASK_CREATED", "task created", {"schema_version": 1, "task": task}, now)
+            return self._save(conn, "create_task", idempotency_key, request, task)
+
+    def add_item(self, *, idempotency_key: str, task_id: str, item_type: str, content: str, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
+        self._require_key(idempotency_key)
+        content = self._text(content, "content")
+        try:
+            item_type = ItemType(item_type).value
+        except ValueError as exc:
+            raise ValidationError(f"invalid item_type: {item_type}") from exc
+        metadata = self._json_object(metadata)
+        request = {"task_id": task_id, "item_type": item_type, "content": content, "metadata": metadata}
+        with self.store.transaction() as conn:
+            old = self._idempotent(conn, "add_item", idempotency_key, request)
+            if old is not None:
+                return old
+            task = self._task(conn, task_id)
+            now = iso_now(self.clock)
+            item_id = _new_id()
+            seq, task_projection = self._advance_task(conn, task, now)
+            item = {"item_id": item_id, "task_id": task_id, "item_type": item_type, "status": "ACTIVE", "content": content, "content_revision": 1, "metadata": metadata, "created_at": now, "updated_at": now, "version": 1}
+            conn.execute("INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (item_id, task_id, item_type, "ACTIVE", content, 1, _json(metadata), now, now, 1))
+            self._insert_event(conn, task_id, seq, "ITEM", item_id, "ITEM_CREATED", "item created", {"schema_version": 1, "item": item, "task": task_projection}, now)
+            return self._save(conn, "add_item", idempotency_key, request, item)
+
+    def add_evidence(self, *, idempotency_key: str, task_id: str, kind: str, content: str, locator: str | None = None, provenance: dict[str, Any] | None = None, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
+        self._require_key(idempotency_key)
+        kind = self._text(kind, "kind")
+        content = self._text(content, "content")
+        provenance = self._json_object(provenance)
+        metadata = self._json_object(metadata)
+        request = {"task_id": task_id, "kind": kind, "content": content, "locator": locator, "provenance": provenance, "metadata": metadata}
+        with self.store.transaction() as conn:
+            old = self._idempotent(conn, "add_evidence", idempotency_key, request)
+            if old is not None:
+                return old
+            task = self._task(conn, task_id)
+            now = iso_now(self.clock)
+            evidence_id = _new_id()
+            evidence = {"evidence_id": evidence_id, "task_id": task_id, "kind": kind, "locator": locator, "content": content, "content_hash": hashlib.sha256(content.encode()).hexdigest(), "provenance": provenance, "metadata": metadata, "created_at": now}
+            seq, task_projection = self._advance_task(conn, task, now)
+            conn.execute("INSERT INTO evidence VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (evidence_id, task_id, kind, locator, content, evidence["content_hash"], _json(provenance), _json(metadata), now))
+            self._insert_event(conn, task_id, seq, "EVIDENCE", evidence_id, "EVIDENCE_CREATED", "evidence created", {"schema_version": 1, "evidence": evidence, "task": task_projection}, now)
+            return self._save(conn, "add_evidence", idempotency_key, request, evidence)
+
+    def link_evidence(self, *, idempotency_key: str, item_id: str, evidence_id: str, relation: str, created_by: str | None = None) -> dict[str, Any]:
+        self._require_key(idempotency_key)
+        relation = relation.upper() if isinstance(relation, str) else relation
+        if relation not in {"SUPPORTS", "CONTRADICTS", "CONTEXT"}:
+            raise ValidationError(f"invalid relation: {relation}")
+        request = {"item_id": item_id, "evidence_id": evidence_id, "relation": relation, "created_by": created_by}
+        with self.store.transaction() as conn:
+            old = self._idempotent(conn, "link_evidence", idempotency_key, request)
+            if old is not None:
+                return old
+            item = conn.execute("SELECT item_id, task_id FROM items WHERE item_id = ?", (item_id,)).fetchone()
+            if item is None:
+                raise ItemNotFound(item_id)
+            evidence = conn.execute("SELECT evidence_id, task_id FROM evidence WHERE evidence_id = ?", (evidence_id,)).fetchone()
+            if evidence is None:
+                raise EvidenceNotFound(evidence_id)
+            if item["task_id"] != evidence["task_id"]:
+                raise CrossTaskReferenceError("item and evidence belong to different tasks")
+            task = self._task(conn, item["task_id"])
+            now = iso_now(self.clock)
+            seq, task_projection = self._advance_task(conn, task, now)
+            try:
+                conn.execute("INSERT INTO item_evidence VALUES (?, ?, ?, ?, ?, ?, ?)", (item_id, item["task_id"], evidence_id, evidence["task_id"], relation, now, created_by))
+            except sqlite3.IntegrityError as exc:
+                raise DuplicateRelation("evidence relation already exists") from exc
+            link = {"item_id": item_id, "item_task_id": item["task_id"], "evidence_id": evidence_id, "evidence_task_id": evidence["task_id"], "relation": relation, "created_at": now, "created_by": created_by}
+            self._insert_event(conn, task["task_id"], seq, "ITEM_EVIDENCE", item_id, "ITEM_EVIDENCE_LINKED", "evidence linked", {"schema_version": 1, "item_evidence": link, "task": task_projection}, now)
+            return self._save(conn, "link_evidence", idempotency_key, request, link)
+
+    def create_relationship(self, *, idempotency_key: str, source_item_id: str, target_item_id: str, relation_type: str, reason: str, actor: str) -> dict[str, Any]:
+        self._require_key(idempotency_key)
+        reason = self._relationship_text(reason, "reason", 2000)
+        actor = self._relationship_text(actor, "actor", 128)
+        relation_type = self._relationship_type(relation_type)
+        request = {"source_item_id": source_item_id, "target_item_id": target_item_id, "relation_type": relation_type, "reason": reason, "actor": actor}
+        with self.store.transaction() as conn:
+            old = self._idempotent(conn, "create_relationship", idempotency_key, request)
+            if old is not None:
+                return old
+            source, target = self._relationship_items(conn, source_item_id, target_item_id)
+            if source["task_id"] != target["task_id"]:
+                raise CrossTaskReferenceError("relationship endpoints belong to different tasks")
+            source_id, target_id = self._canonical_endpoints(source_item_id, target_item_id, relation_type)
+            duplicate = conn.execute("SELECT 1 FROM relationships WHERE task_id = ? AND source_item_id = ? AND target_item_id = ? AND relation_type = ? AND status = 'ACTIVE'", (source["task_id"], source_id, target_id, relation_type)).fetchone()
+            if duplicate is not None:
+                raise DuplicateRelationship("relationship already exists")
+            task = self._task(conn, source["task_id"])
+            now = iso_now(self.clock)
+            relationship_id = _new_id()
+            seq, task_projection = self._advance_task(conn, task, now)
+            relationship = {"relationship_id": relationship_id, "task_id": task["task_id"], "source_item_id": source_id, "source_item_task_id": task["task_id"], "target_item_id": target_id, "target_item_task_id": task["task_id"], "relation_type": relation_type, "status": "ACTIVE", "relationship_version": 1, "created_at": now, "updated_at": now, "created_by": actor, "revoked_at": None, "revoked_reason": None}
+            conn.execute("INSERT INTO relationships VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", tuple(relationship.values()))
+            self._insert_event(conn, task["task_id"], seq, "RELATIONSHIP", relationship_id, "RELATIONSHIP_CREATED", reason, {"schema_version": 1, "relationship": relationship, "task": task_projection}, now, new_status="ACTIVE", new_version=1, actor=actor)
+            return self._save(conn, "create_relationship", idempotency_key, request, relationship)
+
+    def get_relationship(self, relationship_id: str) -> dict[str, Any]:
+        with self.store._read_transaction() as conn:
+            row = conn.execute("SELECT * FROM relationships WHERE relationship_id = ?", (relationship_id,)).fetchone()
+            if row is None:
+                raise RelationshipNotFound(relationship_id)
+            return self._relationship(row)
+
+    def list_relationships(self, *, task_id: str, item_id: str | None = None, relation_type: str | None = None, include_revoked: bool = False) -> list[dict[str, Any]]:
+        with self.store._read_transaction() as conn:
+            self._task(conn, task_id)
+            clauses = ["task_id = ?"]
+            params: list[Any] = [task_id]
+            if item_id is not None:
+                clauses.append("(source_item_id = ? OR target_item_id = ?)")
+                params.extend((item_id, item_id))
+            if relation_type is not None:
+                clauses.append("relation_type = ?")
+                params.append(self._relationship_type(relation_type))
+            if not include_revoked:
+                clauses.append("status = 'ACTIVE'")
+            query = f"SELECT * FROM relationships WHERE {' AND '.join(clauses)} ORDER BY relationship_id"
+            return [self._relationship(row) for row in conn.execute(query, params)]
+
+    def change_relationship(self, *, idempotency_key: str, relationship_id: str, expected_version: int, relation_type: str, reason: str, actor: str) -> dict[str, Any]:
+        self._require_key(idempotency_key)
+        reason = self._relationship_text(reason, "reason", 2000)
+        actor = self._relationship_text(actor, "actor", 128)
+        relation_type = self._relationship_type(relation_type)
+        request = {"relationship_id": relationship_id, "expected_version": expected_version, "relation_type": relation_type, "reason": reason, "actor": actor}
+        with self.store.transaction() as conn:
+            old = self._idempotent(conn, "change_relationship", idempotency_key, request)
+            if old is not None:
+                return old
+            row = conn.execute("SELECT * FROM relationships WHERE relationship_id = ?", (relationship_id,)).fetchone()
+            if row is None:
+                raise RelationshipNotFound(relationship_id)
+            if row["status"] != "ACTIVE":
+                raise ValidationError("cannot change a revoked relationship")
+            if row["relationship_version"] != expected_version:
+                raise VersionConflict(f"expected {expected_version}, actual {row['relationship_version']}")
+            if self._relationship_class(row["relation_type"]) != self._relationship_class(relation_type):
+                raise InvalidRelationshipChange("cannot change relationship direction class")
+            duplicate = conn.execute("SELECT 1 FROM relationships WHERE task_id = ? AND source_item_id = ? AND target_item_id = ? AND relation_type = ? AND status = 'ACTIVE' AND relationship_id <> ?", (row["task_id"], row["source_item_id"], row["target_item_id"], relation_type, relationship_id)).fetchone()
+            if duplicate is not None:
+                raise DuplicateRelationship("relationship already exists")
+            task = self._task(conn, row["task_id"])
+            now = iso_now(self.clock)
+            seq, task_projection = self._advance_task(conn, task, now)
+            updated = conn.execute("UPDATE relationships SET relation_type = ?, updated_at = ?, relationship_version = ? WHERE relationship_id = ? AND relationship_version = ? AND status = 'ACTIVE'", (relation_type, now, expected_version + 1, relationship_id, expected_version))
+            if updated.rowcount != 1:
+                raise VersionConflict("relationship version changed during update")
+            relationship = self._relationship(conn.execute("SELECT * FROM relationships WHERE relationship_id = ?", (relationship_id,)).fetchone())
+            self._insert_event(conn, task["task_id"], seq, "RELATIONSHIP", relationship_id, "RELATIONSHIP_CHANGED", reason, {"schema_version": 1, "relationship": relationship, "task": task_projection}, now, previous_status="ACTIVE", new_status="ACTIVE", previous_version=expected_version, new_version=expected_version + 1, actor=actor)
+            return self._save(conn, "change_relationship", idempotency_key, request, relationship)
+
+    def revoke_relationship(self, *, idempotency_key: str, relationship_id: str, expected_version: int, reason: str, actor: str) -> dict[str, Any]:
+        self._require_key(idempotency_key)
+        reason = self._relationship_text(reason, "reason", 2000)
+        actor = self._relationship_text(actor, "actor", 128)
+        request = {"relationship_id": relationship_id, "expected_version": expected_version, "reason": reason, "actor": actor}
+        with self.store.transaction() as conn:
+            old = self._idempotent(conn, "revoke_relationship", idempotency_key, request)
+            if old is not None:
+                return old
+            row = conn.execute("SELECT * FROM relationships WHERE relationship_id = ?", (relationship_id,)).fetchone()
+            if row is None:
+                raise RelationshipNotFound(relationship_id)
+            if row["relationship_version"] != expected_version:
+                raise VersionConflict(f"expected {expected_version}, actual {row['relationship_version']}")
+            if row["status"] != "ACTIVE":
+                raise ValidationError("relationship is already revoked")
+            task = self._task(conn, row["task_id"])
+            now = iso_now(self.clock)
+            seq, task_projection = self._advance_task(conn, task, now)
+            updated = conn.execute("UPDATE relationships SET status = 'REVOKED', updated_at = ?, relationship_version = ?, revoked_at = ?, revoked_reason = ? WHERE relationship_id = ? AND relationship_version = ? AND status = 'ACTIVE'", (now, expected_version + 1, now, reason, relationship_id, expected_version))
+            if updated.rowcount != 1:
+                raise VersionConflict("relationship version changed during revoke")
+            relationship = self._relationship(conn.execute("SELECT * FROM relationships WHERE relationship_id = ?", (relationship_id,)).fetchone())
+            self._insert_event(conn, task["task_id"], seq, "RELATIONSHIP", relationship_id, "RELATIONSHIP_REVOKED", reason, {"schema_version": 1, "relationship": relationship, "task": task_projection}, now, previous_status="ACTIVE", new_status="REVOKED", previous_version=expected_version, new_version=expected_version + 1, actor=actor)
+            return self._save(conn, "revoke_relationship", idempotency_key, request, relationship)
+
+    def get_potential_impact_candidates(self, *, item_id: str, relation_types: Iterable[str] | None = None) -> list[dict[str, Any]]:
+        with self.store._read_transaction() as conn:
+            item = conn.execute("SELECT item_id, task_id FROM items WHERE item_id = ?", (item_id,)).fetchone()
+            if item is None:
+                raise ItemNotFound(item_id)
+            types = None if relation_types is None else tuple(self._relationship_type(value) for value in relation_types)
+            query = "SELECT * FROM relationships WHERE task_id = ? AND status = 'ACTIVE' AND (source_item_id = ? OR target_item_id = ?)"
+            params: list[Any] = [item["task_id"], item_id, item_id]
+            if types is not None:
+                if not types:
+                    return []
+                query += " AND relation_type IN (" + ",".join("?" for _ in types) + ")"
+                params.extend(types)
+            query += " ORDER BY relationship_id"
+            candidates = []
+            for row in conn.execute(query, params):
+                relation_type = row["relation_type"]
+                if relation_type in {"DEPENDS_ON", "REQUIRES"}:
+                    if row["target_item_id"] != item_id:
+                        continue
+                    affected_item_id = row["source_item_id"]
+                    role = "target"
+                else:
+                    affected_item_id = row["target_item_id"] if row["source_item_id"] == item_id else row["source_item_id"]
+                    role = "endpoint"
+                candidates.append({"affected_item_id": affected_item_id, "relationship_id": row["relationship_id"], "changed_item_role": role, "impact_kind": "POTENTIAL_DIRECT_CANDIDATE"})
+            return sorted(candidates, key=lambda value: (value["affected_item_id"], value["relationship_id"]))
+
+    def get_item(self, item_id: str) -> dict[str, Any]:
+        row = self.store.connection.execute("SELECT * FROM items WHERE item_id = ?", (item_id,)).fetchone()
+        if row is None:
+            raise ItemNotFound(item_id)
+        result = self._item(row)
+        result["evidence"] = [dict(r) for r in self.store.connection.execute("SELECT * FROM item_evidence WHERE item_id = ? ORDER BY evidence_id, relation", (item_id,))]
+        return result
+
+    def list_items(self, *, task_id: str, statuses: Iterable[str] | None = None, item_type: str | None = None) -> list[dict[str, Any]]:
+        self._task(self.store.connection, task_id)
+        clauses = ["task_id = ?"]
+        params: list[Any] = [task_id]
+        if statuses is not None:
+            values = [str(x) for x in statuses]
+            if not values or any(x not in {s.value for s in ItemStatus} for x in values):
+                raise ValidationError("invalid status filter")
+            clauses.append("status IN (" + ",".join("?" for _ in values) + ")")
+            params.extend(values)
+        if item_type is not None:
+            try:
+                item_type = ItemType(item_type).value
+            except ValueError as exc:
+                raise ValidationError("invalid item_type filter") from exc
+            clauses.append("item_type = ?")
+            params.append(item_type)
+        rows = self.store.connection.execute(f"SELECT * FROM items WHERE {' AND '.join(clauses)} ORDER BY item_id", params)
+        return [self._item(row) for row in rows]
+
+    def propose_transition(self, *, item_id: str, target_status: str, reason: str, evidence_refs: Iterable[str] = ()) -> TransitionProposal:
+        row = self.store.connection.execute("SELECT * FROM items WHERE item_id = ?", (item_id,)).fetchone()
+        if row is None:
+            raise ItemNotFound(item_id)
+        refs = tuple(evidence_refs)
+        self._validate_transition(row, target_status, reason, refs)
+        self._validate_refs(self.store.connection, row["task_id"], refs)
+        return TransitionProposal(item_id, row["version"], row["status"], target_status, reason.strip(), refs)
+
+    def apply_transition(self, *, idempotency_key: str, item_id: str, expected_version: int, target_status: str, reason: str, evidence_refs: Iterable[str] = ()) -> dict[str, Any]:
+        self._require_key(idempotency_key)
+        refs = tuple(evidence_refs)
+        request = {"item_id": item_id, "expected_version": expected_version, "target_status": target_status, "reason": reason, "evidence_refs": refs}
+        with self.store.transaction() as conn:
+            old = self._idempotent(conn, "apply_transition", idempotency_key, request)
+            if old is not None:
+                return old
+            row = conn.execute("SELECT * FROM items WHERE item_id = ?", (item_id,)).fetchone()
+            if row is None:
+                raise ItemNotFound(item_id)
+            if row["version"] != expected_version:
+                raise VersionConflict(f"expected {expected_version}, actual {row['version']}")
+            self._validate_transition(row, target_status, reason, refs)
+            self._validate_refs(conn, row["task_id"], refs)
+            task = self._task(conn, row["task_id"])
+            now = iso_now(self.clock)
+            new_version = row["version"] + 1
+            seq, task_projection = self._advance_task(conn, task, now)
+            updated = conn.execute("UPDATE items SET status = ?, updated_at = ?, version = ? WHERE item_id = ? AND version = ?", (target_status, now, new_version, item_id, expected_version))
+            if updated.rowcount != 1:
+                raise VersionConflict("item version changed during transition")
+            item = self._item(conn.execute("SELECT * FROM items WHERE item_id = ?", (item_id,)).fetchone())
+            payload = {"schema_version": 1, "item": item, "previous_status": row["status"], "previous_version": row["version"], "reason": reason.strip(), "evidence_refs": list(refs), "task": task_projection}
+            self._insert_event(conn, task["task_id"], seq, "ITEM", item_id, "ITEM_TRANSITIONED", reason.strip(), payload, now, row["status"], target_status, row["version"], new_version, refs)
+            return self._save(conn, "apply_transition", idempotency_key, request, item)
+
+    def get_events(self, *, task_id: str, item_id: str | None = None, after_sequence: int = 0, limit: int | None = None) -> list[dict[str, Any]]:
+        with self.store._read_transaction() as conn:
+            self._task(conn, task_id)
+            if after_sequence < 0 or (limit is not None and limit < 1):
+                raise ValidationError("invalid event range")
+            query = "SELECT * FROM events WHERE task_id = ? AND event_seq > ?"
+            params: list[Any] = [task_id, after_sequence]
+            if item_id is not None:
+                query += " AND (aggregate_id = ? OR (aggregate_type = 'RELATIONSHIP' AND (json_extract(payload_json, '$.relationship.source_item_id') = ? OR json_extract(payload_json, '$.relationship.target_item_id') = ?)))"
+                params.extend((item_id, item_id, item_id))
+            query += " ORDER BY event_seq"
+            if limit is not None:
+                query += " LIMIT ?"
+                params.append(limit)
+            return [dict(row) for row in conn.execute(query, params)]
+
+    def get_snapshot(self, task_id: str) -> Snapshot:
+        with self.store._read_transaction() as conn:
+            return self._snapshot(conn, task_id)
+
+    def verify_replay(self, task_id: str) -> ReplayResult:
+        with self.store._read_transaction() as conn:
+            return self._verify_replay(conn, task_id)
+
+    def _snapshot(self, conn: sqlite3.Connection, task_id: str) -> Snapshot:
+        task = dict(self._task(conn, task_id))
+        items = tuple(self._item(row) for row in conn.execute("SELECT * FROM items WHERE task_id = ? ORDER BY item_id", (task_id,)))
+        evidence = tuple(self._evidence(row) for row in conn.execute("SELECT * FROM evidence WHERE task_id = ? ORDER BY evidence_id", (task_id,)))
+        links = tuple(dict(row) for row in conn.execute("SELECT * FROM item_evidence WHERE item_task_id = ? ORDER BY item_id, evidence_id, relation", (task_id,)))
+        relationships = tuple(self._relationship(row) for row in conn.execute("SELECT * FROM relationships WHERE task_id = ? ORDER BY relationship_id", (task_id,)))
+        return Snapshot(task, items, evidence, links, relationships)
+
+    def _verify_replay(self, conn: sqlite3.Connection, task_id: str) -> ReplayResult:
+        actual = self._snapshot(conn, task_id)
+        rows = conn.execute("SELECT * FROM events WHERE task_id = ? ORDER BY event_seq", (task_id,)).fetchall()
+        rebuilt = {"task": None, "items": {}, "evidence": {}, "item_evidence": {}, "relationships": {}}
+        active_relationships: set[tuple[str, str, str, str]] = set()
+        for expected, row in enumerate(rows, 1):
+            if row["event_seq"] != expected:
+                raise IntegrityViolation("event sequence is not contiguous")
+            payload = _loads(row["payload_json"])
+            if not isinstance(payload, dict):
+                raise IntegrityViolation("event payload must be a JSON object")
+            self._validate_event_contract(row, payload, task_id, expected)
+            event_type = row["event_type"]
+            if event_type == "TASK_CREATED":
+                rebuilt["task"] = payload["task"]
+            elif event_type == "ITEM_CREATED" or event_type == "ITEM_TRANSITIONED":
+                item = payload["item"]
+                rebuilt["items"][item["item_id"]] = item
+            elif event_type == "EVIDENCE_CREATED":
+                evidence = payload["evidence"]
+                rebuilt["evidence"][evidence["evidence_id"]] = evidence
+            elif event_type == "ITEM_EVIDENCE_LINKED":
+                link = payload["item_evidence"]
+                rebuilt["item_evidence"][self._link_key(link)] = link
+            elif event_type == "RELATIONSHIP_CREATED":
+                relationship = payload["relationship"]
+                if relationship["relationship_id"] in rebuilt["relationships"]:
+                    raise IntegrityViolation("relationship was created twice")
+                self._apply_relationship_created(rebuilt, active_relationships, relationship)
+                rebuilt["relationships"][relationship["relationship_id"]] = relationship
+            elif event_type == "RELATIONSHIP_CHANGED":
+                relationship = payload["relationship"]
+                previous = rebuilt["relationships"].get(relationship["relationship_id"])
+                if previous is None:
+                    raise IntegrityViolation("relationship change has no prior relationship")
+                if row["previous_status"] != previous["status"] or row["previous_version"] != previous["relationship_version"]:
+                    raise IntegrityViolation("relationship change previous state disagrees with replay")
+                self._apply_relationship_changed(active_relationships, previous, relationship)
+                rebuilt["relationships"][relationship["relationship_id"]] = relationship
+            elif event_type == "RELATIONSHIP_REVOKED":
+                relationship = payload["relationship"]
+                previous = rebuilt["relationships"].get(relationship["relationship_id"])
+                if previous is None:
+                    raise IntegrityViolation("relationship revoke has no prior relationship")
+                if row["previous_status"] != previous["status"] or row["previous_version"] != previous["relationship_version"]:
+                    raise IntegrityViolation("relationship revoke previous state disagrees with replay")
+                self._apply_relationship_revoked(active_relationships, previous, relationship)
+                rebuilt["relationships"][relationship["relationship_id"]] = relationship
+            else:
+                raise IntegrityViolation(f"unknown event type: {event_type}")
+            if payload.get("task") is not None:
+                rebuilt["task"] = payload["task"]
+        if not rows or rows[0]["event_seq"] != 1 or rows[0]["event_type"] != "TASK_CREATED":
+            raise IntegrityViolation("TASK_CREATED must be the initial task event")
+        if sum(row["event_type"] == "TASK_CREATED" for row in rows) != 1:
+            raise IntegrityViolation("task history must contain exactly one TASK_CREATED event")
+        if _json(actual.task) != _json(rebuilt["task"]):
+            raise IntegrityViolation("task projection differs from replay")
+        if _json(list(actual.items)) != _json(sorted(rebuilt["items"].values(), key=lambda x: x["item_id"])):
+            raise IntegrityViolation("item projection differs from replay")
+        if _json(list(actual.evidence)) != _json(sorted(rebuilt["evidence"].values(), key=lambda x: x["evidence_id"])):
+            raise IntegrityViolation("evidence projection differs from replay")
+        if _json(list(actual.item_evidence)) != _json(sorted(rebuilt["item_evidence"].values(), key=self._link_key)):
+            raise IntegrityViolation("item_evidence projection differs from replay")
+        if _json(list(actual.relationships)) != _json(sorted(rebuilt["relationships"].values(), key=lambda x: x["relationship_id"])):
+            raise IntegrityViolation("relationship projection differs from replay")
+        return ReplayResult(task_id, len(rows), True)
+
+    def _validate_event_contract(self, row: sqlite3.Row, payload: dict[str, Any], task_id: str, sequence: int) -> None:
+        if payload.get("schema_version") != 1:
+            raise IntegrityViolation("unsupported event payload schema")
+        event_type = row["event_type"]
+        contracts = {
+            "TASK_CREATED": ("TASK", "task"),
+            "ITEM_CREATED": ("ITEM", "item"),
+            "EVIDENCE_CREATED": ("EVIDENCE", "evidence"),
+            "ITEM_EVIDENCE_LINKED": ("ITEM_EVIDENCE", "item_evidence"),
+            "ITEM_TRANSITIONED": ("ITEM", "item"),
+            "RELATIONSHIP_CREATED": ("RELATIONSHIP", "relationship"),
+            "RELATIONSHIP_CHANGED": ("RELATIONSHIP", "relationship"),
+            "RELATIONSHIP_REVOKED": ("RELATIONSHIP", "relationship"),
+        }
+        contract = contracts.get(event_type)
+        if contract is None:
+            raise IntegrityViolation(f"unknown event type: {event_type}")
+        aggregate_type, entity_key = contract
+        entity = payload.get(entity_key)
+        task = payload.get("task")
+        event_meta = payload.get("event")
+        if not isinstance(entity, dict) or not isinstance(task, dict) or not isinstance(event_meta, dict):
+            raise IntegrityViolation("event payload is incomplete")
+        required_event_fields = {"task_id", "aggregate_id", "aggregate_type", "event_type", "previous_status", "new_status", "previous_version", "new_version", "reason", "evidence_refs", "created_at"}
+        if event_type.startswith("RELATIONSHIP_"):
+            required_event_fields.add("actor")
+        if not required_event_fields.issubset(event_meta):
+            raise IntegrityViolation("event metadata is incomplete")
+        if not isinstance(task.get("task_id"), str) or type(task.get("last_event_seq")) is not int:
+            raise IntegrityViolation("task payload has invalid types")
+        string_event_fields = ("task_id", "aggregate_id", "aggregate_type", "event_type", "reason", "created_at")
+        if any(not isinstance(event_meta[field], str) for field in string_event_fields):
+            raise IntegrityViolation("event metadata has invalid string types")
+        if event_type.startswith("RELATIONSHIP_"):
+            actor = event_meta["actor"]
+            if type(actor) is not str or actor != actor.strip() or not 1 <= len(actor) <= 128:
+                raise IntegrityViolation("event actor is invalid")
+            if type(event_meta["reason"]) is not str or event_meta["reason"] != event_meta["reason"].strip() or not 1 <= len(event_meta["reason"]) <= 2000:
+                raise IntegrityViolation("event reason is invalid")
+        if any(value is not None and not isinstance(value, str) for value in (event_meta["previous_status"], event_meta["new_status"])):
+            raise IntegrityViolation("event metadata has invalid status types")
+        if any(value is not None and type(value) is not int for value in (event_meta["previous_version"], event_meta["new_version"])):
+            raise IntegrityViolation("event metadata has invalid version types")
+        if not isinstance(event_meta["evidence_refs"], list) or any(not isinstance(ref, str) for ref in event_meta["evidence_refs"]):
+            raise IntegrityViolation("event metadata has invalid evidence reference types")
+        if task.get("task_id") != task_id or task.get("last_event_seq") != sequence:
+            raise IntegrityViolation("event payload task does not match event sequence")
+        entity_task_id = entity.get("task_id", entity.get("item_task_id"))
+        if entity_task_id != task_id:
+            raise IntegrityViolation("event payload entity belongs to another task")
+        if event_type == "ITEM_EVIDENCE_LINKED" and entity.get("evidence_task_id") != task_id:
+            raise IntegrityViolation("linked evidence belongs to another task")
+        if event_type == "ITEM_EVIDENCE_LINKED":
+            required_link_fields = {"item_id", "item_task_id", "evidence_id", "evidence_task_id", "relation", "created_at"}
+            if not required_link_fields.issubset(entity):
+                raise IntegrityViolation("item-evidence payload is incomplete")
+            if any(not isinstance(entity[field], str) or not entity[field] for field in required_link_fields):
+                raise IntegrityViolation("item-evidence payload has invalid field types")
+            if entity["relation"] not in {"SUPPORTS", "CONTRADICTS", "CONTEXT"}:
+                raise IntegrityViolation("item-evidence payload has invalid relation")
+        if event_meta.get("task_id") != row["task_id"]:
+            raise IntegrityViolation("event header task_id disagrees with payload")
+        header_fields = ("aggregate_id", "aggregate_type", "event_type", "previous_status", "new_status", "previous_version", "new_version", "reason", "created_at")
+        for field in header_fields:
+            if event_meta.get(field) != row[field]:
+                raise IntegrityViolation(f"event header field disagrees with payload: {field}")
+        payload_refs = event_meta.get("evidence_refs", [])
+        try:
+            header_refs = _loads(row["evidence_refs_json"])
+        except (TypeError, ValueError, json.JSONDecodeError) as exc:
+            raise IntegrityViolation("invalid evidence_refs_json") from exc
+        if payload_refs != header_refs:
+            raise IntegrityViolation("event evidence references disagree with payload")
+        if event_meta["aggregate_type"] != aggregate_type:
+            raise IntegrityViolation("event aggregate type is invalid for event type")
+        expected_id = entity.get("relationship_id") or entity.get("item_id") or entity.get("evidence_id") or entity.get("task_id")
+        if event_type == "ITEM_EVIDENCE_LINKED":
+            expected_id = entity.get("item_id")
+        if event_meta["aggregate_id"] != expected_id:
+            raise IntegrityViolation("event aggregate id is invalid for payload")
+        if event_type.startswith("RELATIONSHIP_"):
+            self._validate_relationship_payload(entity, task_id)
+            if event_type == "RELATIONSHIP_CREATED":
+                if row["previous_status"] is not None or row["previous_version"] is not None or row["new_status"] != "ACTIVE" or row["new_version"] != 1:
+                    raise IntegrityViolation("invalid RELATIONSHIP_CREATED header")
+                if entity["status"] != "ACTIVE" or entity["relationship_version"] != 1 or entity["created_at"] != row["created_at"] or entity["updated_at"] != entity["created_at"]:
+                    raise IntegrityViolation("invalid RELATIONSHIP_CREATED projection")
+            elif event_type == "RELATIONSHIP_CHANGED":
+                if row["previous_status"] != "ACTIVE" or row["new_status"] != "ACTIVE" or type(row["previous_version"]) is not int or type(row["new_version"]) is not int or row["new_version"] != row["previous_version"] + 1:
+                    raise IntegrityViolation("invalid RELATIONSHIP_CHANGED header")
+                if entity["status"] != "ACTIVE" or entity["relationship_version"] != row["new_version"] or entity["updated_at"] != row["created_at"] or entity["revoked_at"] is not None or entity["revoked_reason"] is not None:
+                    raise IntegrityViolation("invalid RELATIONSHIP_CHANGED projection")
+            else:
+                if row["previous_status"] != "ACTIVE" or row["new_status"] != "REVOKED" or type(row["previous_version"]) is not int or type(row["new_version"]) is not int or row["new_version"] != row["previous_version"] + 1:
+                    raise IntegrityViolation("invalid RELATIONSHIP_REVOKED header")
+                if entity["status"] != "REVOKED" or entity["relationship_version"] != row["new_version"] or entity["updated_at"] != row["created_at"] or entity["revoked_at"] != row["created_at"]:
+                    raise IntegrityViolation("invalid RELATIONSHIP_REVOKED projection")
+        elif event_type == "TASK_CREATED":
+            if sequence != 1 or row["previous_status"] is not None or row["new_status"] is not None or row["previous_version"] is not None or row["new_version"] is not None:
+                raise IntegrityViolation("invalid TASK_CREATED header")
+            if task.get("created_at") != row["created_at"]:
+                raise IntegrityViolation("TASK_CREATED timestamp disagrees with payload")
+        elif event_type in {"ITEM_CREATED", "EVIDENCE_CREATED", "ITEM_EVIDENCE_LINKED"}:
+            if any(row[field] is not None for field in ("previous_status", "new_status", "previous_version", "new_version")):
+                raise IntegrityViolation(f"invalid {event_type} status/version header")
+            entity_created_at = entity.get("created_at")
+            if entity_created_at != row["created_at"]:
+                raise IntegrityViolation(f"{event_type} timestamp disagrees with payload")
+        else:
+            if row["previous_status"] != payload.get("previous_status") or row["previous_version"] != payload.get("previous_version"):
+                raise IntegrityViolation("transition previous state disagrees with payload")
+            if row["new_status"] != entity.get("status") or row["new_version"] != entity.get("version"):
+                raise IntegrityViolation("transition new state disagrees with payload")
+            if entity.get("updated_at") != row["created_at"]:
+                raise IntegrityViolation("transition timestamp disagrees with payload")
+
+    @staticmethod
+    def _relationship_text(value: Any, field: str, limit: int) -> str:
+        if type(value) is not str:
+            raise ValidationError(f"{field} must be a string")
+        value = value.strip()
+        if not value or len(value) > limit:
+            raise ValidationError(f"{field} must contain 1 to {limit} characters")
+        return value
+
+    @staticmethod
+    def _relationship_type(value: Any) -> str:
+        if not isinstance(value, str):
+            raise ValidationError("invalid relationship type")
+        try:
+            return RelationshipType(value.upper()).value
+        except ValueError as exc:
+            raise ValidationError(f"invalid relationship type: {value}") from exc
+
+    @staticmethod
+    def _relationship_class(value: str) -> str:
+        return "SYMMETRIC" if value in {RelationshipType.RELATES_TO.value, RelationshipType.CONTRADICTS.value} else "DIRECTED"
+
+    @staticmethod
+    def _canonical_endpoints(source_item_id: str, target_item_id: str, relation_type: str) -> tuple[str, str]:
+        if source_item_id == target_item_id:
+            raise ValidationError("relationship cannot reference the same item twice")
+        if ReasoningStateManager._relationship_class(relation_type) == "SYMMETRIC":
+            return tuple(sorted((source_item_id, target_item_id)))
+        return source_item_id, target_item_id
+
+    @staticmethod
+    def _relationship_items(conn: sqlite3.Connection, source_item_id: str, target_item_id: str) -> tuple[sqlite3.Row, sqlite3.Row]:
+        source = conn.execute("SELECT item_id, task_id FROM items WHERE item_id = ?", (source_item_id,)).fetchone()
+        if source is None:
+            raise ItemNotFound(source_item_id)
+        target = conn.execute("SELECT item_id, task_id FROM items WHERE item_id = ?", (target_item_id,)).fetchone()
+        if target is None:
+            raise ItemNotFound(target_item_id)
+        return source, target
+
+    @staticmethod
+    def _relationship(row: sqlite3.Row) -> dict[str, Any]:
+        return {"relationship_id": row["relationship_id"], "task_id": row["task_id"], "source_item_id": row["source_item_id"], "source_item_task_id": row["source_item_task_id"], "target_item_id": row["target_item_id"], "target_item_task_id": row["target_item_task_id"], "relation_type": row["relation_type"], "status": row["status"], "relationship_version": row["relationship_version"], "created_at": row["created_at"], "updated_at": row["updated_at"], "created_by": row["created_by"], "revoked_at": row["revoked_at"], "revoked_reason": row["revoked_reason"]}
+
+    @staticmethod
+    def _relationship_identity(value: dict[str, Any]) -> tuple[str, str, str, str]:
+        if value["relation_type"] in {"RELATES_TO", "CONTRADICTS"} and value["source_item_id"] >= value["target_item_id"]:
+            raise IntegrityViolation("symmetric relationship endpoints are not canonical")
+        return value["task_id"], value["source_item_id"], value["target_item_id"], value["relation_type"]
+
+    def _validate_relationship_payload(self, relationship: dict[str, Any], task_id: str) -> None:
+        required = {"relationship_id", "task_id", "source_item_id", "source_item_task_id", "target_item_id", "target_item_task_id", "relation_type", "status", "relationship_version", "created_at", "updated_at", "created_by", "revoked_at", "revoked_reason"}
+        if set(relationship) != required:
+            raise IntegrityViolation("relationship payload fields are invalid")
+        if relationship["task_id"] != task_id or relationship["source_item_task_id"] != task_id or relationship["target_item_task_id"] != task_id:
+            raise IntegrityViolation("relationship payload task is invalid")
+        if any(type(relationship[field]) is not str or not relationship[field] for field in ("relationship_id", "task_id", "source_item_id", "source_item_task_id", "target_item_id", "target_item_task_id", "relation_type", "status", "created_at", "updated_at", "created_by")):
+            raise IntegrityViolation("relationship payload string fields are invalid")
+        if relationship["relation_type"] not in {value.value for value in RelationshipType} or relationship["status"] not in {"ACTIVE", "REVOKED"} or type(relationship["relationship_version"]) is not int or relationship["relationship_version"] < 1:
+            raise IntegrityViolation("relationship payload enum or version is invalid")
+        if relationship["source_item_id"] == relationship["target_item_id"]:
+            raise IntegrityViolation("relationship cannot reference the same item twice")
+        if relationship["created_by"] != relationship["created_by"].strip() or not 1 <= len(relationship["created_by"]) <= 128:
+            raise IntegrityViolation("relationship created_by is invalid")
+        if relationship["status"] == "ACTIVE":
+            if relationship["revoked_at"] is not None or relationship["revoked_reason"] is not None:
+                raise IntegrityViolation("active relationship has revoke fields")
+        else:
+            if type(relationship["revoked_at"]) is not str or not relationship["revoked_at"] or type(relationship["revoked_reason"]) is not str or not relationship["revoked_reason"].strip() or relationship["revoked_reason"] != relationship["revoked_reason"].strip() or len(relationship["revoked_reason"]) > 2000:
+                raise IntegrityViolation("revoked relationship fields are invalid")
+        self._relationship_identity(relationship)
+
+    def _apply_relationship_created(self, rebuilt: dict[str, Any], active_relationships: set[tuple[str, str, str, str]], relationship: dict[str, Any]) -> None:
+        if relationship["source_item_id"] not in rebuilt["items"] or relationship["target_item_id"] not in rebuilt["items"]:
+            raise IntegrityViolation("relationship endpoint is missing during replay")
+        if relationship["status"] != "ACTIVE" or relationship["relationship_version"] != 1:
+            raise IntegrityViolation("invalid relationship creation state")
+        identity = self._relationship_identity(relationship)
+        if identity in active_relationships:
+            raise IntegrityViolation("duplicate active relationship identity")
+        active_relationships.add(identity)
+
+    def _apply_relationship_changed(self, active_relationships: set[tuple[str, str, str, str]], previous: dict[str, Any], relationship: dict[str, Any]) -> None:
+        if previous["status"] != "ACTIVE" or relationship["status"] != "ACTIVE" or relationship["relationship_version"] != previous["relationship_version"] + 1:
+            raise IntegrityViolation("invalid relationship change state")
+        self._assert_relationship_immutable_fields(previous, relationship)
+        if self._relationship_class(previous["relation_type"]) != self._relationship_class(relationship["relation_type"]):
+            raise IntegrityViolation("relationship direction class changed")
+        previous_identity = self._relationship_identity(previous)
+        new_identity = self._relationship_identity(relationship)
+        if previous_identity not in active_relationships:
+            raise IntegrityViolation("previous relationship identity is not active")
+        active_relationships.remove(previous_identity)
+        if new_identity in active_relationships:
+            raise IntegrityViolation("duplicate active relationship identity")
+        active_relationships.add(new_identity)
+
+    def _apply_relationship_revoked(self, active_relationships: set[tuple[str, str, str, str]], previous: dict[str, Any], relationship: dict[str, Any]) -> None:
+        if previous["status"] != "ACTIVE" or relationship["status"] != "REVOKED" or relationship["relationship_version"] != previous["relationship_version"] + 1:
+            raise IntegrityViolation("invalid relationship revoke state")
+        self._assert_relationship_immutable_fields(previous, relationship)
+        if relationship["relation_type"] != previous["relation_type"]:
+            raise IntegrityViolation("relationship type changed during revoke")
+        identity = self._relationship_identity(previous)
+        if identity not in active_relationships:
+            raise IntegrityViolation("previous relationship identity is not active")
+        active_relationships.remove(identity)
+
+    @staticmethod
+    def _assert_relationship_immutable_fields(previous: dict[str, Any], current: dict[str, Any]) -> None:
+        fields = ("relationship_id", "task_id", "source_item_id", "source_item_task_id", "target_item_id", "target_item_task_id", "created_at", "created_by")
+        if any(current[field] != previous[field] for field in fields):
+            raise IntegrityViolation("relationship immutable fields changed")
+
+    def _idempotent(self, conn: sqlite3.Connection, operation: str, key: str, request: Any) -> dict[str, Any] | None:
+        row = conn.execute("SELECT request_hash, response_json FROM idempotency_records WHERE operation = ? AND idempotency_key = ?", (operation, key)).fetchone()
+        if row is None:
+            return None
+        if row["request_hash"] != _request_hash(request):
+            raise IdempotencyConflict(f"key already used for a different {operation} request")
+        return _loads(row["response_json"])
+
+    def _save(self, conn: sqlite3.Connection, operation: str, key: str, request: Any, response: dict[str, Any]) -> dict[str, Any]:
+        conn.execute("INSERT INTO idempotency_records VALUES (?, ?, ?, ?, ?)", (operation, key, _request_hash(request), _json(response), iso_now(self.clock)))
+        return response
+
+    def _advance_task(self, conn: sqlite3.Connection, task: sqlite3.Row, now: str) -> tuple[int, dict[str, Any]]:
+        seq = task["last_event_seq"] + 1
+        conn.execute("UPDATE tasks SET updated_at = ?, last_event_seq = ? WHERE task_id = ? AND last_event_seq = ?", (now, seq, task["task_id"], task["last_event_seq"]))
+        if conn.execute("SELECT changes()").fetchone()[0] != 1:
+            raise IntegrityViolation("task cursor changed unexpectedly")
+        return seq, {"task_id": task["task_id"], "title": task["title"], "status": task["status"], "created_at": task["created_at"], "updated_at": now, "last_event_seq": seq}
+
+    @staticmethod
+    def _insert_event(conn: sqlite3.Connection, task_id: str, seq: int, aggregate_type: str, aggregate_id: str, event_type: str, reason: str, payload: dict[str, Any], created_at: str, previous_status: str | None = None, new_status: str | None = None, previous_version: int | None = None, new_version: int | None = None, evidence_refs: Iterable[str] = (), actor: str | None = None) -> None:
+        refs = list(evidence_refs)
+        event = {"task_id": task_id, "aggregate_id": aggregate_id, "aggregate_type": aggregate_type, "event_type": event_type, "previous_status": previous_status, "new_status": new_status, "previous_version": previous_version, "new_version": new_version, "reason": reason, "evidence_refs": refs, "created_at": created_at}
+        if actor is not None:
+            event["actor"] = actor
+        payload = {**payload, "event": event}
+        conn.execute("INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (_new_id(), task_id, seq, aggregate_type, aggregate_id, event_type, previous_status, new_status, previous_version, new_version, reason, _json(refs), _json(payload), created_at))
+
+    @staticmethod
+    def _task(conn: sqlite3.Connection, task_id: str) -> sqlite3.Row:
+        row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+        if row is None:
+            raise TaskNotFound(task_id)
+        return row
+
+    @staticmethod
+    def _item(row: sqlite3.Row) -> dict[str, Any]:
+        return {"item_id": row["item_id"], "task_id": row["task_id"], "item_type": row["item_type"], "status": row["status"], "content": row["content"], "content_revision": row["content_revision"], "metadata": _loads(row["metadata_json"]), "created_at": row["created_at"], "updated_at": row["updated_at"], "version": row["version"]}
+
+    @staticmethod
+    def _evidence(row: sqlite3.Row) -> dict[str, Any]:
+        return {"evidence_id": row["evidence_id"], "task_id": row["task_id"], "kind": row["kind"], "locator": row["locator"], "content": row["content"], "content_hash": row["content_hash"], "provenance": _loads(row["provenance_json"]), "metadata": _loads(row["metadata_json"]), "created_at": row["created_at"]}
+
+    @staticmethod
+    def _link_key(value: dict[str, Any]) -> tuple[str, str, str]:
+        return value["item_id"], value["evidence_id"], value["relation"]
+
+    @staticmethod
+    def _require_key(value: str) -> None:
+        if not isinstance(value, str) or not value.strip():
+            raise ValidationError("idempotency_key must be non-empty")
+
+    @staticmethod
+    def _text(value: str, field: str) -> str:
+        if not isinstance(value, str) or not value.strip():
+            raise ValidationError(f"{field} must be non-empty")
+        return value
+
+    @staticmethod
+    def _json_object(value: dict[str, Any] | None) -> dict[str, Any]:
+        value = {} if value is None else value
+        if not isinstance(value, dict):
+            raise ValidationError("metadata and provenance must be objects")
+        try:
+            _json(value)
+        except (TypeError, ValueError) as exc:
+            raise ValidationError("metadata and provenance must be JSON serializable") from exc
+        return value
+
+    @staticmethod
+    def _validate_transition(row: sqlite3.Row, target: str, reason: str, refs: tuple[str, ...]) -> None:
+        try:
+            target = ItemStatus(target).value
+        except ValueError as exc:
+            raise InvalidTransition(f"invalid target status: {target}") from exc
+        if not isinstance(reason, str) or not reason.strip():
+            raise MissingEvidenceOrReason("reason must be non-empty")
+        validate_transition(row["item_type"], row["status"], target)
+        if target in FINAL_REQUIRING_SUPPORT and not refs and not reason.strip():
+            raise MissingEvidenceOrReason("final transition needs evidence or reason")
+
+    @staticmethod
+    def _validate_refs(conn: sqlite3.Connection, task_id: str, refs: tuple[str, ...]) -> None:
+        if len(set(refs)) != len(refs):
+            raise ValidationError("duplicate evidence references")
+        for evidence_id in refs:
+            row = conn.execute("SELECT task_id FROM evidence WHERE evidence_id = ?", (evidence_id,)).fetchone()
+            if row is None:
+                raise EvidenceNotFound(evidence_id)
+            if row["task_id"] != task_id:
+                raise CrossTaskReferenceError("evidence belongs to a different task")
