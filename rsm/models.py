@@ -261,3 +261,175 @@ class ConflictReport(NamedTuple):
     snapshot_sequence: int
     findings: tuple[ConflictFinding, ...]
 
+
+# ---------------------------------------------------------------------------
+# Phase 7.1 — Explicit Policy & Decision Layer (Policy Evaluation)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PolicyCondition:
+    """Deklarative, evaluierbare Bedingung — festes Prädikaten-Vokabular."""
+
+    predicate: str
+    subject: str
+    params: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class PolicyRule:
+    rule_id: str
+    rule_version: int
+    description: str
+    conditions: tuple[PolicyCondition, ...]
+    outcome: str
+    priority: int | None = None
+
+
+@dataclass(frozen=True)
+class Policy:
+    policy_id: str
+    policy_version: int
+    rules: tuple[PolicyRule, ...]
+    status: Literal["ACTIVE", "RETIRED"]
+
+
+@dataclass(frozen=True)
+class AnalysisBinding:
+    """Caller-deklarierte Provenienz eines AnalysisResult."""
+
+    analysis_ref: str
+    analysis_id: Literal["dependencies", "impact"]
+    start_item_id: str
+    task_id: str
+    snapshot_source: Literal["projection", "event_log"]
+    snapshot_sequence: int
+    result: AnalysisResult
+
+
+@dataclass(frozen=True)
+class PolicyAnalysisInput:
+    """Predicate-Sicht: nur die für Prädikate freigegebenen Felder."""
+
+    task_id: str
+    snapshot_source: Literal["projection", "event_log"]
+    snapshot_sequence: int
+    task: dict[str, Any]
+    items: tuple[dict[str, Any], ...]
+    relationships: tuple[dict[str, Any], ...]
+    item_evidence: tuple[dict[str, Any], ...]
+    evidence: tuple[dict[str, Any], ...]
+    conflict_report: ConflictReport | None
+    analysis_bindings: tuple[AnalysisBinding, ...]
+
+
+ConditionStateValue = Literal["SATISFIED", "NOT_SATISFIED", "NOT_EVALUABLE", "CONFLICTING"]
+RuleResultValue = ConditionStateValue
+
+
+@dataclass(frozen=True)
+class ConditionStateRecord:
+    predicate: str
+    subject: str
+    params: dict[str, Any]
+    state: ConditionStateValue
+    detail: str
+
+
+@dataclass(frozen=True)
+class RuleEvaluation:
+    policy_id: str
+    policy_version: int
+    rule_id: str
+    rule_version: int
+    condition_states: tuple[ConditionStateRecord, ...]
+    rule_result: RuleResultValue
+    outcome: str | None
+    priority: int | None
+
+
+@dataclass(frozen=True)
+class OutcomeRecord:
+    """Eine einzelne Outcome-Provenienz (matched_outcomes, AmbiguityRecord.candidates)."""
+
+    policy_id: str
+    policy_version: int
+    rule_id: str
+    rule_version: int
+    outcome: str
+    priority: int | None
+
+
+@dataclass(frozen=True)
+class AmbiguityRecord:
+    scope: Literal["POLICY", "REPORT"]
+    policy_id: str | None
+    policy_version: int | None
+    candidates: tuple[OutcomeRecord, ...]
+
+
+@dataclass(frozen=True)
+class MatchedRuleRef:
+    """Einzelne satisfied-Regel-Provenienz innerhalb PolicyOutcomeRecord.matched_rule_refs."""
+
+    rule_id: str
+    rule_version: int
+    outcome: str
+    priority: int | None
+
+
+@dataclass(frozen=True)
+class PolicyOutcomeRecord:
+    policy_id: str
+    policy_version: int
+    status: Literal["ACTIVE"]
+    satisfied_rule_ids: tuple[tuple[str, int], ...]
+    policy_outcome: str
+    matched_rule_refs: tuple[MatchedRuleRef, ...]
+
+
+@dataclass(frozen=True)
+class UnevaluableRecord:
+    policy_id: str
+    policy_version: int
+    rule_id: str
+    rule_version: int
+    not_evaluable_predicates: tuple[str, ...]
+    detail: str
+
+
+@dataclass(frozen=True)
+class ConflictingRecord:
+    policy_id: str
+    policy_version: int
+    rule_id: str
+    rule_version: int
+    conflicting_predicates: tuple[str, ...]
+    detail: str
+
+
+@dataclass(frozen=True)
+class SkippedPolicy:
+    policy_id: str
+    policy_version: int
+    status: Literal["RETIRED"]
+    reason: str
+
+
+@dataclass(frozen=True)
+class DecisionReport:
+    report_id: str
+    task_id: str
+    snapshot_source: str
+    snapshot_sequence: int
+    policy_set: tuple[tuple[str, int, str], ...]
+    predicate_catalog_version: int
+    evaluations: tuple[RuleEvaluation, ...]
+    policy_outcomes: tuple[PolicyOutcomeRecord, ...]
+    matched_outcomes: tuple[OutcomeRecord, ...]
+    ambiguities: tuple[AmbiguityRecord, ...]
+    unevaluable: tuple[UnevaluableRecord, ...]
+    conflicting: tuple[ConflictingRecord, ...]
+    skipped_policies: tuple[SkippedPolicy, ...]
+    limitations: tuple[str, ...]
+

@@ -9,6 +9,7 @@ from collections.abc import Iterable
 from typing import Any
 
 from . import conflicts
+from .canonical import canonical_json as _json, request_hash as _request_hash
 from .clock import Clock, SystemClock, iso_now
 from .errors import (
     CrossTaskReferenceError,
@@ -37,19 +38,11 @@ from .transitions import FINAL_REQUIRING_SUPPORT, validate_transition
 from .traversal import traverse
 
 
-def _json(value: Any) -> str:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-
-
 def _loads(value: str) -> Any:
     try:
         return json.loads(value)
     except (json.JSONDecodeError, TypeError, UnicodeDecodeError) as exc:
         raise IntegrityViolation("invalid stored JSON") from exc
-
-
-def _request_hash(value: Any) -> str:
-    return hashlib.sha256(_json(value).encode("utf-8")).hexdigest()
 
 
 def _new_id() -> str:

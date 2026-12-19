@@ -82,3 +82,22 @@ class RuleEvaluationError(RSMError):
         super().__init__(f"conflict rule {rule_id!r} v{rule_version} failed during evaluation")
         self.rule_id = rule_id
         self.rule_version = rule_version
+
+
+class PolicyEvaluationError(RSMError):
+    """Ausführungsfehler innerhalb der Policy-Auswertung (Phase 7.1).
+
+    Trägt die vollständige Policy-/Rule-Identität des Fehlerorts. Die
+    ursprüngliche Exception bleibt über ``raise ... from exc`` als Ursache
+    erhalten; sie wird nicht verschluckt oder stillschweigend konvertiert.
+    """
+
+    def __init__(self, policy_id: str, policy_version: int, rule_id: str, rule_version: int) -> None:
+        super().__init__(
+            f"policy {policy_id!r} v{policy_version} rule {rule_id!r} v{rule_version} "
+            "failed during evaluation"
+        )
+        self.policy_id = policy_id
+        self.policy_version = policy_version
+        self.rule_id = rule_id
+        self.rule_version = rule_version
