@@ -28,6 +28,7 @@ from .errors import (
 from .models import (ContextEvent, ContextEvidence, ContextHistory, ContextItem,
                      ContextItemEvidence, ContextObject, ContextProvenance,
                      ContextRelationship, ContextSnapshot, ContextTask,
+                     HistoricalContextObject,
                      ItemStatus, ItemType, RelationshipType, ReplayResult,
                      Snapshot, TransitionProposal)
 from .storage import SQLiteStore
@@ -454,6 +455,34 @@ class ReasoningStateManager:
         with self.store._read_transaction() as conn:
             return self._verify_replay(conn, task_id)
 
+    def reconstruct_historical_context(self, *, task_id: str, as_of_sequence: int) -> HistoricalContextObject:
+        with self.store._read_transaction() as conn:
+            task_row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            if task_row is None:
+                raise TaskNotFound(task_id)
+            watermark = task_row["last_event_seq"]
+            if type(watermark) is not int or watermark < 1:
+                raise IntegrityViolation("task watermark is invalid")
+            if conn.execute("SELECT 1 FROM events WHERE task_id = ? AND event_seq = ? LIMIT 1", (task_id, watermark)).fetchone() is None:
+                raise IntegrityViolation("task watermark has no corresponding event")
+            if conn.execute("SELECT 1 FROM events WHERE task_id = ? AND event_seq > ? LIMIT 1", (task_id, watermark)).fetchone() is not None:
+                raise IntegrityViolation("task watermark disagrees with event history")
+            if type(as_of_sequence) is not int or as_of_sequence < 1 or as_of_sequence > watermark:
+                raise ValidationError("invalid as_of_sequence")
+            rows = conn.execute("SELECT * FROM events WHERE task_id = ? AND event_seq <= ? ORDER BY event_seq", (task_id, as_of_sequence)).fetchall()
+            rebuilt, provenance = self._replay_prefix(rows, task_id, as_of_sequence)
+            task = deepcopy(rebuilt["task"])
+            task["last_event_seq"] = as_of_sequence
+            task_context = ContextTask(task, provenance["task"])
+            snapshot = ContextSnapshot(
+                as_of_sequence,
+                tuple(ContextItem(deepcopy(value), provenance["items"][key]) for key, value in sorted(rebuilt["items"].items())),
+                tuple(ContextEvidence(deepcopy(value), provenance["evidence"][key]) for key, value in sorted(rebuilt["evidence"].items())),
+                tuple(ContextItemEvidence(deepcopy(value), provenance["item_evidence"][key]) for key, value in sorted(rebuilt["item_evidence"].items(), key=lambda entry: entry[0])),
+                tuple(ContextRelationship(deepcopy(value), provenance["relationships"][key]) for key, value in sorted(rebuilt["relationships"].items())),
+            )
+            return HistoricalContextObject(1, as_of_sequence, watermark, task_context, snapshot)
+
     def _snapshot(self, conn: sqlite3.Connection, task_id: str, task_row: sqlite3.Row | None = None) -> Snapshot:
         task = dict(task_row if task_row is not None else self._task(conn, task_id))
         items = tuple(self._item(row) for row in conn.execute("SELECT * FROM items WHERE task_id = ? ORDER BY item_id", (task_id,)))
@@ -467,53 +496,7 @@ class ReasoningStateManager:
         rows = conn.execute("SELECT * FROM events WHERE task_id = ? ORDER BY event_seq", (task_id,)).fetchall()
         rebuilt = {"task": None, "items": {}, "evidence": {}, "item_evidence": {}, "relationships": {}}
         active_relationships: set[tuple[str, str, str, str]] = set()
-        for expected, row in enumerate(rows, 1):
-            if row["event_seq"] != expected:
-                raise IntegrityViolation("event sequence is not contiguous")
-            payload = _loads(row["payload_json"])
-            if not isinstance(payload, dict):
-                raise IntegrityViolation("event payload must be a JSON object")
-            self._validate_event_contract(row, payload, task_id, expected)
-            event_type = row["event_type"]
-            if event_type == "TASK_CREATED":
-                rebuilt["task"] = payload["task"]
-            elif event_type == "ITEM_CREATED" or event_type == "ITEM_TRANSITIONED":
-                item = payload["item"]
-                rebuilt["items"][item["item_id"]] = item
-            elif event_type == "EVIDENCE_CREATED":
-                evidence = payload["evidence"]
-                rebuilt["evidence"][evidence["evidence_id"]] = evidence
-            elif event_type == "ITEM_EVIDENCE_LINKED":
-                link = payload["item_evidence"]
-                rebuilt["item_evidence"][self._link_key(link)] = link
-            elif event_type == "RELATIONSHIP_CREATED":
-                relationship = payload["relationship"]
-                if relationship["relationship_id"] in rebuilt["relationships"]:
-                    raise IntegrityViolation("relationship was created twice")
-                self._apply_relationship_created(rebuilt, active_relationships, relationship)
-                rebuilt["relationships"][relationship["relationship_id"]] = relationship
-            elif event_type == "RELATIONSHIP_CHANGED":
-                relationship = payload["relationship"]
-                previous = rebuilt["relationships"].get(relationship["relationship_id"])
-                if previous is None:
-                    raise IntegrityViolation("relationship change has no prior relationship")
-                if row["previous_status"] != previous["status"] or row["previous_version"] != previous["relationship_version"]:
-                    raise IntegrityViolation("relationship change previous state disagrees with replay")
-                self._apply_relationship_changed(active_relationships, previous, relationship)
-                rebuilt["relationships"][relationship["relationship_id"]] = relationship
-            elif event_type == "RELATIONSHIP_REVOKED":
-                relationship = payload["relationship"]
-                previous = rebuilt["relationships"].get(relationship["relationship_id"])
-                if previous is None:
-                    raise IntegrityViolation("relationship revoke has no prior relationship")
-                if row["previous_status"] != previous["status"] or row["previous_version"] != previous["relationship_version"]:
-                    raise IntegrityViolation("relationship revoke previous state disagrees with replay")
-                self._apply_relationship_revoked(active_relationships, previous, relationship)
-                rebuilt["relationships"][relationship["relationship_id"]] = relationship
-            else:
-                raise IntegrityViolation(f"unknown event type: {event_type}")
-            if payload.get("task") is not None:
-                rebuilt["task"] = payload["task"]
+        rebuilt, _ = self._replay_prefix(rows, task_id, len(rows), rebuilt=rebuilt, active_relationships=active_relationships)
         if not rows or rows[0]["event_seq"] != 1 or rows[0]["event_type"] != "TASK_CREATED":
             raise IntegrityViolation("TASK_CREATED must be the initial task event")
         if sum(row["event_type"] == "TASK_CREATED" for row in rows) != 1:
@@ -529,6 +512,86 @@ class ReasoningStateManager:
         if _json(list(actual.relationships)) != _json(sorted(rebuilt["relationships"].values(), key=lambda x: x["relationship_id"])):
             raise IntegrityViolation("relationship projection differs from replay")
         return ReplayResult(task_id, len(rows), True)
+
+    def _replay_prefix(self, rows: list[sqlite3.Row], task_id: str, target: int, *, rebuilt: dict[str, Any] | None = None, active_relationships: set[tuple[str, str, str, str]] | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
+        rebuilt = rebuilt or {"task": None, "items": {}, "evidence": {}, "item_evidence": {}, "relationships": {}}
+        active_relationships = active_relationships or set()
+        provenance = {"task": None, "items": {}, "evidence": {}, "item_evidence": {}, "relationships": {}}
+        if len(rows) != target:
+            raise IntegrityViolation("event sequence is not contiguous")
+        for expected, row in enumerate(rows, 1):
+            if row["event_seq"] != expected:
+                raise IntegrityViolation("event sequence is not contiguous")
+            payload = _loads(row["payload_json"])
+            if not isinstance(payload, dict):
+                raise IntegrityViolation("event payload must be a JSON object")
+            self._validate_event_contract(row, payload, task_id, expected)
+            event_type = row["event_type"]
+            event_id = row["event_id"]
+            if event_type == "TASK_CREATED":
+                if rebuilt["task"] is not None:
+                    raise IntegrityViolation("task history contains multiple TASK_CREATED events")
+                rebuilt["task"] = payload["task"]
+                provenance["task"] = ContextProvenance("event_log", task_id, expected, event_id)
+            elif event_type == "ITEM_CREATED" or event_type == "ITEM_TRANSITIONED":
+                item = payload["item"]
+                item_id = item["item_id"]
+                if event_type == "ITEM_CREATED":
+                    if item_id in rebuilt["items"]:
+                        raise IntegrityViolation("item was created twice")
+                else:
+                    previous = rebuilt["items"].get(item_id)
+                    if (previous is None or row["previous_status"] != previous["status"]
+                            or row["previous_version"] != previous["version"]
+                            or row["new_version"] != previous["version"] + 1
+                            or item["version"] != previous["version"] + 1):
+                        raise IntegrityViolation("item transition has no matching prior state")
+                rebuilt["items"][item_id] = item
+                provenance["items"][item_id] = ContextProvenance("event_log", task_id, expected, event_id)
+            elif event_type == "EVIDENCE_CREATED":
+                evidence = payload["evidence"]
+                evidence_id = evidence["evidence_id"]
+                if evidence_id in rebuilt["evidence"]:
+                    raise IntegrityViolation("evidence was created twice")
+                rebuilt["evidence"][evidence_id] = evidence
+                provenance["evidence"][evidence_id] = ContextProvenance("event_log", task_id, expected, event_id)
+            elif event_type == "ITEM_EVIDENCE_LINKED":
+                link = payload["item_evidence"]
+                if link["item_id"] not in rebuilt["items"] or link["evidence_id"] not in rebuilt["evidence"]:
+                    raise IntegrityViolation("item-evidence link references a future or missing aggregate")
+                key = self._link_key(link)
+                if key in rebuilt["item_evidence"]:
+                    raise IntegrityViolation("item-evidence link was created twice")
+                rebuilt["item_evidence"][key] = link
+                provenance["item_evidence"][key] = ContextProvenance("event_log", task_id, expected, event_id)
+            elif event_type == "RELATIONSHIP_CREATED":
+                relationship = payload["relationship"]
+                if relationship["relationship_id"] in rebuilt["relationships"]:
+                    raise IntegrityViolation("relationship was created twice")
+                self._apply_relationship_created(rebuilt, active_relationships, relationship)
+                rebuilt["relationships"][relationship["relationship_id"]] = relationship
+                provenance["relationships"][relationship["relationship_id"]] = ContextProvenance("event_log", task_id, expected, event_id)
+            elif event_type in {"RELATIONSHIP_CHANGED", "RELATIONSHIP_REVOKED"}:
+                relationship = payload["relationship"]
+                previous = rebuilt["relationships"].get(relationship["relationship_id"])
+                if previous is None:
+                    raise IntegrityViolation("relationship lifecycle event has no prior relationship")
+                if row["previous_status"] != previous["status"] or row["previous_version"] != previous["relationship_version"]:
+                    raise IntegrityViolation("relationship lifecycle previous state disagrees with replay")
+                if event_type == "RELATIONSHIP_CHANGED":
+                    self._apply_relationship_changed(active_relationships, previous, relationship)
+                else:
+                    self._apply_relationship_revoked(active_relationships, previous, relationship)
+                rebuilt["relationships"][relationship["relationship_id"]] = relationship
+                provenance["relationships"][relationship["relationship_id"]] = ContextProvenance("event_log", task_id, expected, event_id)
+            if payload.get("task") is not None:
+                rebuilt["task"] = payload["task"]
+                provenance["task"] = ContextProvenance("event_log", task_id, expected, event_id)
+        if not rows or rows[0]["event_seq"] != 1 or rows[0]["event_type"] != "TASK_CREATED" or rebuilt["task"] is None:
+            raise IntegrityViolation("TASK_CREATED must be the initial task event")
+        if sum(row["event_type"] == "TASK_CREATED" for row in rows) != 1:
+            raise IntegrityViolation("task history must contain exactly one TASK_CREATED event")
+        return rebuilt, provenance
 
     def _validate_event_contract(self, row: sqlite3.Row, payload: dict[str, Any], task_id: str, sequence: int) -> None:
         if payload.get("schema_version") != 1:
@@ -560,6 +623,10 @@ class ReasoningStateManager:
             raise IntegrityViolation("event metadata is incomplete")
         if not isinstance(task.get("task_id"), str) or type(task.get("last_event_seq")) is not int:
             raise IntegrityViolation("task payload has invalid types")
+        if set(task) != {"task_id", "title", "status", "created_at", "updated_at", "last_event_seq"}:
+            raise IntegrityViolation("task payload fields are invalid")
+        if any(type(task[field]) is not str or not task[field].strip() for field in ("task_id", "title", "created_at", "updated_at")) or task["status"] != "ACTIVE" or task["last_event_seq"] < 1:
+            raise IntegrityViolation("task payload values are invalid")
         string_event_fields = ("task_id", "aggregate_id", "aggregate_type", "event_type", "reason", "created_at")
         if any(not isinstance(event_meta[field], str) for field in string_event_fields):
             raise IntegrityViolation("event metadata has invalid string types")
@@ -582,6 +649,16 @@ class ReasoningStateManager:
             raise IntegrityViolation("event payload entity belongs to another task")
         if event_type == "ITEM_EVIDENCE_LINKED" and entity.get("evidence_task_id") != task_id:
             raise IntegrityViolation("linked evidence belongs to another task")
+        if event_type in {"ITEM_CREATED", "ITEM_TRANSITIONED"}:
+            if set(entity) != {"item_id", "task_id", "item_type", "status", "content", "content_revision", "metadata", "created_at", "updated_at", "version"}:
+                raise IntegrityViolation("item payload fields are invalid")
+            if (type(entity["item_id"]) is not str or not entity["item_id"] or type(entity["item_type"]) is not str or entity["item_type"] not in {value.value for value in ItemType} or type(entity["status"]) is not str or entity["status"] not in {value.value for value in ItemStatus} or type(entity["content"]) is not str or type(entity["content_revision"]) is not int or entity["content_revision"] < 1 or type(entity["metadata"]) is not dict or type(entity["created_at"]) is not str or type(entity["updated_at"]) is not str or type(entity["version"]) is not int or entity["version"] < 1):
+                raise IntegrityViolation("item payload values are invalid")
+        elif event_type == "EVIDENCE_CREATED":
+            if set(entity) != {"evidence_id", "task_id", "kind", "locator", "content", "content_hash", "provenance", "metadata", "created_at"}:
+                raise IntegrityViolation("evidence payload fields are invalid")
+            if (type(entity["evidence_id"]) is not str or not entity["evidence_id"] or type(entity["kind"]) is not str or not entity["kind"] or (entity["locator"] is not None and type(entity["locator"]) is not str) or type(entity["content"]) is not str or type(entity["content_hash"]) is not str or not entity["content_hash"] or type(entity["provenance"]) is not dict or type(entity["metadata"]) is not dict or type(entity["created_at"]) is not str):
+                raise IntegrityViolation("evidence payload values are invalid")
         if event_type == "ITEM_EVIDENCE_LINKED":
             required_link_fields = {"item_id", "item_task_id", "evidence_id", "evidence_task_id", "relation", "created_at"}
             if not required_link_fields.issubset(entity):
@@ -638,6 +715,8 @@ class ReasoningStateManager:
             entity_created_at = entity.get("created_at")
             if entity_created_at != row["created_at"]:
                 raise IntegrityViolation(f"{event_type} timestamp disagrees with payload")
+            if event_type == "ITEM_CREATED" and entity["version"] != 1:
+                raise IntegrityViolation("ITEM_CREATED must start at version 1")
         else:
             if row["previous_status"] != payload.get("previous_status") or row["previous_version"] != payload.get("previous_version"):
                 raise IntegrityViolation("transition previous state disagrees with payload")

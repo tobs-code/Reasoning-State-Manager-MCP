@@ -164,6 +164,15 @@ class ContextObject:
 
 
 @dataclass(frozen=True)
+class HistoricalContextObject:
+    schema_version: int
+    as_of_sequence: int
+    current_watermark: int
+    task: ContextTask
+    snapshot: ContextSnapshot
+
+
+@dataclass(frozen=True)
 class ReplayResult:
     task_id: str
     event_count: int
