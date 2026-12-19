@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any, Literal, NamedTuple
+from typing import Any, Iterable, Literal, NamedTuple, Protocol
 
 
 class ItemType(StrEnum):
@@ -201,4 +201,63 @@ class ReplayResult:
     task_id: str
     event_count: int
     consistent: bool
+
+
+@dataclass(frozen=True)
+class ConflictAnalysisInput:
+    """Isolierte, flache Analyse-Eingabe für eine externe Konfliktregel.
+
+    Die Enthaltenen Dicts sind Fachprojektionen ohne Audit-Felder; jede Regel
+    erhält pro ``evaluate``-Aufruf eine eigene ``deepcopy`` dieser Struktur.
+    """
+
+    task_id: str
+    items: tuple[dict[str, Any], ...]
+    relationships: tuple[dict[str, Any], ...]
+    item_evidence: tuple[dict[str, Any], ...]
+    evidence: tuple[dict[str, Any], ...]
+
+
+@dataclass(frozen=True)
+class RuleFinding:
+    """Von einer externen Konfliktregel gelieferter Konflikthinweis."""
+
+    conflict_kind: str
+    item_ids: tuple[str, ...]
+    explanation: str
+    relationship_ids: tuple[str, ...] = ()
+    evidence_ids: tuple[str, ...] = ()
+
+
+class ConflictRule(Protocol):
+    """Minimaler Vertrag einer externen Konfliktregel (Phase 6)."""
+
+    rule_id: str
+    rule_version: int
+
+    def evaluate(self, snapshot: ConflictAnalysisInput) -> Iterable[RuleFinding]: ...
+
+
+@dataclass(frozen=True)
+class ConflictFinding:
+    """Normalisierter, validierter Konflikthinweis im Ergebnisbericht."""
+
+    conflict_kind: str
+    detection_basis: str
+    item_ids: tuple[str, ...]
+    relationship_ids: tuple[str, ...]
+    evidence_ids: tuple[str, ...]
+    context_evidence_ids: tuple[str, ...]
+    rule_id: str | None
+    rule_version: int | None
+    explanation: str
+
+
+class ConflictReport(NamedTuple):
+    """Deterministischer Ergebnisbericht einer Konfliktanalyse."""
+
+    task_id: str
+    snapshot_source: Literal["projection", "event_log"]
+    snapshot_sequence: int
+    findings: tuple[ConflictFinding, ...]
 

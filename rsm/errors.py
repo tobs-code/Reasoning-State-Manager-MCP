@@ -68,3 +68,17 @@ class StorageError(RSMError):
 
 class IntegrityViolation(RSMError):
     pass
+
+
+class RuleEvaluationError(RSMError):
+    """Ausführungsfehler einer externen Konfliktregel (Phase 6).
+
+    Führt die registrierte ``rule_id``/``rule_version`` der fehlerhaften Regel.
+    Die ursprüngliche Exception bleibt über ``raise ... from exc`` als Ursache
+    erhalten; sie wird nicht verschluckt oder stillschweigend konvertiert.
+    """
+
+    def __init__(self, rule_id: str, rule_version: int) -> None:
+        super().__init__(f"conflict rule {rule_id!r} v{rule_version} failed during evaluation")
+        self.rule_id = rule_id
+        self.rule_version = rule_version

@@ -8,6 +8,7 @@ from copy import deepcopy
 from collections.abc import Iterable
 from typing import Any
 
+from . import conflicts
 from .clock import Clock, SystemClock, iso_now
 from .errors import (
     CrossTaskReferenceError,
@@ -28,7 +29,7 @@ from .errors import (
 from .models import (AnalysisResult, ContextEvent, ContextEvidence, ContextHistory, ContextItem,
                      ContextItemEvidence, ContextObject, ContextProvenance,
                      ContextRelationship, ContextSnapshot, ContextTask,
-                     DependencyResult, HistoricalContextObject,
+                     ConflictReport, DependencyResult, HistoricalContextObject,
                      ImpactResult, ItemStatus, ItemType, RelationshipType, ReplayResult,
                      Snapshot, TransitionProposal)
 from .storage import SQLiteStore
@@ -639,6 +640,31 @@ class ReasoningStateManager:
     def verify_replay(self, task_id: str) -> ReplayResult:
         with self.store._read_transaction() as conn:
             return self._verify_replay(conn, task_id)
+
+    def analyze_conflicts(self, *, task_id: str, rules: Iterable[Any]) -> ConflictReport:
+        if type(task_id) is not str or not task_id.strip():
+            raise ValidationError("invalid task_id")
+        registered = conflicts.prepare_rules(rules)
+        try:
+            with self.store._read_transaction() as conn:
+                snapshot = self._snapshot(conn, task_id)
+            canonical = conflicts.canonical_from_current(snapshot)
+            conflicts.validate_conflict_snapshot(canonical)
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+            raise IntegrityViolation("conflict snapshot data is structurally invalid") from exc
+        return conflicts.run_conflict_analysis(
+            canonical, registered, "projection", canonical.task["last_event_seq"]
+        )
+
+    def analyze_historical_conflicts(self, *, context: HistoricalContextObject, rules: Iterable[Any]) -> ConflictReport:
+        if not isinstance(context, HistoricalContextObject):
+            raise ValidationError("context must be a HistoricalContextObject")
+        registered = conflicts.prepare_rules(rules)
+        canonical, as_of_sequence = conflicts.canonical_from_historical(context)
+        conflicts.validate_conflict_snapshot(canonical)
+        return conflicts.run_conflict_analysis(
+            canonical, registered, "event_log", as_of_sequence
+        )
 
     def reconstruct_historical_context(self, *, task_id: str, as_of_sequence: int) -> HistoricalContextObject:
         with self.store._read_transaction() as conn:
