@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 
 class ItemType(StrEnum):
@@ -90,6 +90,77 @@ class Snapshot:
     evidence: tuple[dict[str, Any], ...]
     item_evidence: tuple[dict[str, Any], ...]
     relationships: tuple[dict[str, Any], ...]
+
+
+@dataclass(frozen=True)
+class ContextProvenance:
+    source: Literal["projection", "event_log"]
+    task_id: str
+    event_seq: int | None = None
+    event_id: str | None = None
+
+
+@dataclass(frozen=True)
+class ContextTask:
+    data: dict[str, Any]
+    provenance: ContextProvenance
+
+
+@dataclass(frozen=True)
+class ContextItem:
+    data: dict[str, Any]
+    provenance: ContextProvenance
+
+
+@dataclass(frozen=True)
+class ContextEvidence:
+    data: dict[str, Any]
+    provenance: ContextProvenance
+
+
+@dataclass(frozen=True)
+class ContextItemEvidence:
+    data: dict[str, Any]
+    provenance: ContextProvenance
+
+
+@dataclass(frozen=True)
+class ContextRelationship:
+    data: dict[str, Any]
+    provenance: ContextProvenance
+
+
+@dataclass(frozen=True)
+class ContextEvent:
+    data: dict[str, Any]
+    provenance: ContextProvenance
+
+
+@dataclass(frozen=True)
+class ContextSnapshot:
+    last_event_seq: int
+    items: tuple[ContextItem, ...]
+    evidence: tuple[ContextEvidence, ...]
+    item_evidence: tuple[ContextItemEvidence, ...]
+    relationships: tuple[ContextRelationship, ...]
+
+
+@dataclass(frozen=True)
+class ContextHistory:
+    included: bool
+    complete: bool
+    after_sequence: int
+    first_event_seq: int | None
+    last_event_seq: int | None
+    events: tuple[ContextEvent, ...]
+
+
+@dataclass(frozen=True)
+class ContextObject:
+    schema_version: int
+    task: ContextTask
+    snapshot: ContextSnapshot
+    history: ContextHistory
 
 
 @dataclass(frozen=True)

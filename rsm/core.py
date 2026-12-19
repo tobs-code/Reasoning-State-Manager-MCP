@@ -4,6 +4,7 @@ import hashlib
 import json
 import sqlite3
 import uuid
+from copy import deepcopy
 from collections.abc import Iterable
 from typing import Any
 
@@ -24,7 +25,11 @@ from .errors import (
     ValidationError,
     VersionConflict,
 )
-from .models import ItemStatus, ItemType, RelationshipType, ReplayResult, Snapshot, TransitionProposal
+from .models import (ContextEvent, ContextEvidence, ContextHistory, ContextItem,
+                     ContextItemEvidence, ContextObject, ContextProvenance,
+                     ContextRelationship, ContextSnapshot, ContextTask,
+                     ItemStatus, ItemType, RelationshipType, ReplayResult,
+                     Snapshot, TransitionProposal)
 from .storage import SQLiteStore
 from .transitions import FINAL_REQUIRING_SUPPORT, validate_transition
 
@@ -274,6 +279,93 @@ class ReasoningStateManager:
                 candidates.append({"affected_item_id": affected_item_id, "relationship_id": row["relationship_id"], "changed_item_role": role, "impact_kind": "POTENTIAL_DIRECT_CANDIDATE"})
             return sorted(candidates, key=lambda value: (value["affected_item_id"], value["relationship_id"]))
 
+    def reconstruct_context(self, *, task_id: str, include_events: bool = False, event_after_sequence: int = 0, event_limit: int | None = None) -> ContextObject:
+        if type(include_events) is not bool:
+            raise ValidationError("include_events must be a boolean")
+        if type(event_after_sequence) is not int or event_after_sequence < 0:
+            raise ValidationError("invalid event_after_sequence")
+        if event_limit is not None and (type(event_limit) is not int or event_limit < 1):
+            raise ValidationError("invalid event_limit")
+        try:
+            with self.store._read_transaction() as conn:
+                task_row = self._task(conn, task_id)
+                task = dict(task_row)
+                watermark = task["last_event_seq"]
+                self._validate_context_projection(task, current := self._snapshot(conn, task_id, task_row), watermark)
+                cursor_event = conn.execute("SELECT 1 FROM events WHERE task_id = ? AND event_seq = ? LIMIT 1", (task_id, watermark)).fetchone()
+                if cursor_event is None:
+                    raise IntegrityViolation("task watermark has no corresponding event")
+                future_event = conn.execute("SELECT 1 FROM events WHERE task_id = ? AND event_seq > ? LIMIT 1", (task_id, watermark)).fetchone()
+                if future_event is not None:
+                    raise IntegrityViolation("task watermark disagrees with event history")
+                provenance = ContextProvenance("projection", task_id)
+                context_task = ContextTask(deepcopy(task), provenance)
+                context_snapshot = ContextSnapshot(
+                    watermark,
+                    tuple(ContextItem(deepcopy(value), provenance) for value in current.items),
+                    tuple(ContextEvidence(deepcopy(value), provenance) for value in current.evidence),
+                    tuple(ContextItemEvidence(deepcopy(value), provenance) for value in current.item_evidence),
+                    tuple(ContextRelationship(deepcopy(value), provenance) for value in current.relationships),
+                )
+                events: tuple[ContextEvent, ...] = ()
+                included = include_events
+                complete = False
+                first_event_seq = last_event_seq = None
+                if include_events:
+                    query = "SELECT * FROM events WHERE task_id = ? AND event_seq > ? AND event_seq <= ? ORDER BY event_seq"
+                    params: list[Any] = [task_id, event_after_sequence, watermark]
+                    if event_limit is not None:
+                        query += " LIMIT ?"
+                        params.append(event_limit + 1)
+                    rows = conn.execute(query, params).fetchall()
+                    has_more = event_limit is not None and len(rows) > event_limit
+                    if has_more:
+                        rows = rows[:event_limit]
+                    complete = not has_more
+                    converted = []
+                    for row in rows:
+                        payload = _loads(row["payload_json"])
+                        if not isinstance(payload, dict):
+                            raise IntegrityViolation("event payload must be a JSON object")
+                        self._validate_event_contract(row, payload, task_id, row["event_seq"])
+                        converted.append(ContextEvent(deepcopy(dict(row)), ContextProvenance("event_log", task_id, row["event_seq"], row["event_id"])))
+                    events = tuple(converted)
+                    if events:
+                        first_event_seq = events[0].data["event_seq"]
+                        last_event_seq = events[-1].data["event_seq"]
+                history = ContextHistory(included, complete, event_after_sequence, first_event_seq, last_event_seq, events)
+                return ContextObject(1, context_task, context_snapshot, history)
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+            raise IntegrityViolation("context data is structurally invalid") from exc
+
+    @staticmethod
+    def _validate_context_projection(task: dict[str, Any], snapshot: Snapshot, watermark: Any) -> None:
+        task_id = task.get("task_id")
+        required = {"task_id", "title", "status", "created_at", "updated_at", "last_event_seq"}
+        if set(task) != required:
+            raise IntegrityViolation("task projection fields are invalid")
+        if (type(task_id) is not str or not task_id.strip()
+                or type(task["title"]) is not str or not task["title"].strip()
+                or task["status"] != "ACTIVE"
+                or type(task["created_at"]) is not str or not task["created_at"].strip()
+                or type(task["updated_at"]) is not str or not task["updated_at"].strip()
+                or type(watermark) is not int or watermark < 0):
+            raise IntegrityViolation("task projection is invalid")
+        if any(value.get("task_id") != task_id for value in snapshot.items + snapshot.evidence):
+            raise IntegrityViolation("projection contains a cross-task item or evidence")
+        item_ids = {value["item_id"] for value in snapshot.items}
+        evidence_ids = {value["evidence_id"] for value in snapshot.evidence}
+        for link in snapshot.item_evidence:
+            if link.get("item_id") not in item_ids or link.get("evidence_id") not in evidence_ids:
+                raise IntegrityViolation("item-evidence link references a missing object")
+            if link.get("item_task_id") != task_id or link.get("evidence_task_id") != task_id:
+                raise IntegrityViolation("item-evidence link crosses task boundaries")
+        for relationship in snapshot.relationships:
+            if relationship.get("task_id") != task_id or relationship.get("source_item_task_id") != task_id or relationship.get("target_item_task_id") != task_id:
+                raise IntegrityViolation("relationship crosses task boundaries")
+            if relationship.get("source_item_id") not in item_ids or relationship.get("target_item_id") not in item_ids:
+                raise IntegrityViolation("relationship references a missing item")
+
     def get_item(self, item_id: str) -> dict[str, Any]:
         row = self.store.connection.execute("SELECT * FROM items WHERE item_id = ?", (item_id,)).fetchone()
         if row is None:
@@ -362,8 +454,8 @@ class ReasoningStateManager:
         with self.store._read_transaction() as conn:
             return self._verify_replay(conn, task_id)
 
-    def _snapshot(self, conn: sqlite3.Connection, task_id: str) -> Snapshot:
-        task = dict(self._task(conn, task_id))
+    def _snapshot(self, conn: sqlite3.Connection, task_id: str, task_row: sqlite3.Row | None = None) -> Snapshot:
+        task = dict(task_row if task_row is not None else self._task(conn, task_id))
         items = tuple(self._item(row) for row in conn.execute("SELECT * FROM items WHERE task_id = ? ORDER BY item_id", (task_id,)))
         evidence = tuple(self._evidence(row) for row in conn.execute("SELECT * FROM evidence WHERE task_id = ? ORDER BY evidence_id", (task_id,)))
         links = tuple(dict(row) for row in conn.execute("SELECT * FROM item_evidence WHERE item_task_id = ? ORDER BY item_id, evidence_id, relation", (task_id,)))
