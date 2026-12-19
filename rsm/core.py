@@ -25,14 +25,15 @@ from .errors import (
     ValidationError,
     VersionConflict,
 )
-from .models import (ContextEvent, ContextEvidence, ContextHistory, ContextItem,
+from .models import (AnalysisResult, ContextEvent, ContextEvidence, ContextHistory, ContextItem,
                      ContextItemEvidence, ContextObject, ContextProvenance,
                      ContextRelationship, ContextSnapshot, ContextTask,
-                     HistoricalContextObject,
-                     ItemStatus, ItemType, RelationshipType, ReplayResult,
+                     DependencyResult, HistoricalContextObject,
+                     ImpactResult, ItemStatus, ItemType, RelationshipType, ReplayResult,
                      Snapshot, TransitionProposal)
 from .storage import SQLiteStore
 from .transitions import FINAL_REQUIRING_SUPPORT, validate_transition
+from .traversal import traverse
 
 
 def _json(value: Any) -> str:
@@ -52,6 +53,123 @@ def _request_hash(value: Any) -> str:
 
 def _new_id() -> str:
     return str(uuid.uuid4())
+
+
+def _impact_candidate(item_id: str, relationship: dict[str, Any]) -> dict[str, Any] | None:
+    relation_type = relationship["relation_type"]
+    if relation_type in {"DEPENDS_ON", "REQUIRES"}:
+        if relationship["target_item_id"] != item_id:
+            return None
+        affected_item_id = relationship["source_item_id"]
+        role = "target"
+    else:
+        if relationship["source_item_id"] == item_id:
+            affected_item_id = relationship["target_item_id"]
+        elif relationship["target_item_id"] == item_id:
+            affected_item_id = relationship["source_item_id"]
+        else:
+            return None
+        role = "endpoint"
+    return {"affected_item_id": affected_item_id, "relationship_id": relationship["relationship_id"], "changed_item_role": role, "impact_kind": "POTENTIAL_DIRECT_CANDIDATE"}
+
+
+def _analysis_adjacency(relationships: Iterable[dict[str, Any]], analysis: str) -> dict[str, list[tuple[str, str]]]:
+    adjacency: dict[str, list[tuple[str, str]]] = {}
+    for relationship in relationships:
+        if relationship["status"] != "ACTIVE":
+            continue
+        relation_type = relationship["relation_type"]
+        source_id, target_id = relationship["source_item_id"], relationship["target_item_id"]
+        relationship_id = relationship["relationship_id"]
+        if analysis == "dependencies":
+            if relation_type in ("DEPENDS_ON", "REQUIRES"):
+                adjacency.setdefault(source_id, []).append((target_id, relationship_id))
+        elif relation_type in ("DEPENDS_ON", "REQUIRES"):
+            adjacency.setdefault(target_id, []).append((source_id, relationship_id))
+        else:
+            adjacency.setdefault(source_id, []).append((target_id, relationship_id))
+            adjacency.setdefault(target_id, []).append((source_id, relationship_id))
+    for neighbors in adjacency.values():
+        neighbors.sort()
+    return adjacency
+
+
+def _analysis_results(entries: tuple, analysis: str) -> tuple:
+    if analysis == "dependencies":
+        return tuple(DependencyResult(entry.item_id, entry.distance, entry.path_item_ids, entry.path_relationship_ids) for entry in entries)
+    return tuple(ImpactResult(entry.item_id, entry.distance, entry.path_item_ids, entry.path_relationship_ids) for entry in entries)
+
+
+def _validate_analysis_limits(max_depth: int | None, max_nodes: int | None) -> None:
+    if max_depth is not None and (type(max_depth) is not int or max_depth < 0):
+        raise ValidationError("invalid max_depth")
+    if max_nodes is not None and (type(max_nodes) is not int or max_nodes < 1):
+        raise ValidationError("invalid max_nodes")
+
+
+_ANALYSIS_RELATION_TYPES = {"RELATES_TO", "DEPENDS_ON", "REQUIRES", "CONTRADICTS"}
+_ANALYSIS_SYMMETRIC_TYPES = {"RELATES_TO", "CONTRADICTS"}
+_ANALYSIS_RELATIONSHIP_FIELDS = (
+    "relationship_id", "task_id", "source_item_id", "source_item_task_id",
+    "target_item_id", "target_item_task_id", "relation_type", "status",
+    "relationship_version", "created_at", "updated_at", "created_by",
+    "revoked_at", "revoked_reason",
+)
+_ANALYSIS_TEXT_FIELDS = (
+    "relationship_id", "task_id", "source_item_id", "source_item_task_id",
+    "target_item_id", "target_item_task_id", "created_at", "updated_at",
+)
+
+
+def _analysis_text(value: Any) -> bool:
+    return type(value) is str and bool(value.strip())
+
+
+def _validate_analysis_relationships(task_id: str, item_ids: set[str], relationships: Iterable[dict[str, Any]]) -> None:
+    for relationship in relationships:
+        if not isinstance(relationship, dict):
+            raise IntegrityViolation("relationship is not a mapping")
+        if any(field not in relationship for field in _ANALYSIS_RELATIONSHIP_FIELDS):
+            raise IntegrityViolation("relationship is missing required fields")
+        for field in _ANALYSIS_TEXT_FIELDS:
+            if not _analysis_text(relationship[field]):
+                raise IntegrityViolation(f"invalid relationship {field}")
+        created_by = relationship["created_by"]
+        if not _analysis_text(created_by) or len(created_by.strip()) > 128:
+            raise IntegrityViolation("invalid relationship created_by")
+        if relationship["task_id"] != task_id:
+            raise IntegrityViolation("relationship belongs to a different task")
+        if relationship["source_item_task_id"] != task_id or relationship["target_item_task_id"] != task_id:
+            raise IntegrityViolation("relationship endpoint task mismatch")
+        relation_type = relationship["relation_type"]
+        if relation_type not in _ANALYSIS_RELATION_TYPES:
+            raise IntegrityViolation("unknown relationship type")
+        status = relationship["status"]
+        if status not in ("ACTIVE", "REVOKED"):
+            raise IntegrityViolation("unknown relationship status")
+        if type(relationship["relationship_version"]) is not int or relationship["relationship_version"] < 1:
+            raise IntegrityViolation("invalid relationship version")
+        source_id, target_id = relationship["source_item_id"], relationship["target_item_id"]
+        if source_id == target_id:
+            raise IntegrityViolation("self relationship")
+        if source_id not in item_ids or target_id not in item_ids:
+            raise IntegrityViolation("relationship endpoint is missing")
+        if relation_type in _ANALYSIS_SYMMETRIC_TYPES and not source_id < target_id:
+            raise IntegrityViolation("symmetric relationship endpoints are not canonical")
+        if status == "ACTIVE":
+            if relationship["revoked_at"] is not None or relationship["revoked_reason"] is not None:
+                raise IntegrityViolation("active relationship has revocation fields")
+        else:
+            if not _analysis_text(relationship["revoked_at"]):
+                raise IntegrityViolation("revoked relationship is missing revoked_at")
+            revoked_reason = relationship["revoked_reason"]
+            if not _analysis_text(revoked_reason) or len(revoked_reason.strip()) > 2000:
+                raise IntegrityViolation("invalid revoked_reason")
+
+
+def _run_analysis(item_id: str, relationships: Iterable[dict[str, Any]], analysis: str, *, max_depth: int | None, max_nodes: int | None) -> AnalysisResult:
+    entries, complete = traverse(item_id, _analysis_adjacency(relationships, analysis), max_depth=max_depth, max_nodes=max_nodes)
+    return AnalysisResult(analysis, item_id, _analysis_results(entries, analysis), complete)
 
 
 class ReasoningStateManager:
@@ -268,17 +386,84 @@ class ReasoningStateManager:
             query += " ORDER BY relationship_id"
             candidates = []
             for row in conn.execute(query, params):
-                relation_type = row["relation_type"]
-                if relation_type in {"DEPENDS_ON", "REQUIRES"}:
-                    if row["target_item_id"] != item_id:
-                        continue
-                    affected_item_id = row["source_item_id"]
-                    role = "target"
-                else:
-                    affected_item_id = row["target_item_id"] if row["source_item_id"] == item_id else row["source_item_id"]
-                    role = "endpoint"
-                candidates.append({"affected_item_id": affected_item_id, "relationship_id": row["relationship_id"], "changed_item_role": role, "impact_kind": "POTENTIAL_DIRECT_CANDIDATE"})
+                candidate = _impact_candidate(item_id, self._relationship(row))
+                if candidate is not None:
+                    candidates.append(candidate)
             return sorted(candidates, key=lambda value: (value["affected_item_id"], value["relationship_id"]))
+
+    def get_transitive_dependencies(self, *, task_id: str, item_id: str, max_depth: int | None = None, max_nodes: int | None = None) -> AnalysisResult:
+        return self._graph_analysis(task_id=task_id, item_id=item_id, max_depth=max_depth, max_nodes=max_nodes, analysis="dependencies")
+
+    def get_transitive_impact(self, *, task_id: str, item_id: str, max_depth: int | None = None, max_nodes: int | None = None) -> AnalysisResult:
+        return self._graph_analysis(task_id=task_id, item_id=item_id, max_depth=max_depth, max_nodes=max_nodes, analysis="impact")
+
+    def get_direct_dependencies(self, *, task_id: str, item_id: str) -> AnalysisResult:
+        return self.get_transitive_dependencies(task_id=task_id, item_id=item_id, max_depth=1)
+
+    def _graph_analysis(self, *, task_id: str, item_id: str, max_depth: int | None, max_nodes: int | None, analysis: str) -> AnalysisResult:
+        _validate_analysis_limits(max_depth, max_nodes)
+        with self.store._read_transaction() as conn:
+            self._task(conn, task_id)
+            item = conn.execute("SELECT task_id FROM items WHERE item_id = ?", (item_id,)).fetchone()
+            if item is None or item["task_id"] != task_id:
+                raise ItemNotFound(item_id)
+            rows = conn.execute("SELECT * FROM relationships WHERE task_id = ? ORDER BY relationship_id", (task_id,)).fetchall()
+            item_ids = {row["item_id"] for row in conn.execute("SELECT item_id FROM items WHERE task_id = ?", (task_id,))}
+        relationships = [self._relationship(row) for row in rows]
+        _validate_analysis_relationships(task_id, item_ids, relationships)
+        return _run_analysis(item_id, relationships, analysis, max_depth=max_depth, max_nodes=max_nodes)
+
+    def analyze_historical_context(self, *, context: HistoricalContextObject, item_id: str, analysis: str, max_depth: int | None = None, max_nodes: int | None = None):
+        if not isinstance(context, HistoricalContextObject):
+            raise ValidationError("context must be a HistoricalContextObject")
+        if analysis not in ("direct_dependencies", "transitive_dependencies", "direct_impact", "transitive_impact"):
+            raise ValidationError("invalid analysis")
+        if analysis in ("direct_dependencies", "direct_impact") and (max_depth is not None or max_nodes is not None):
+            raise ValidationError("max_depth and max_nodes are not supported for direct analyses")
+        _validate_analysis_limits(max_depth, max_nodes)
+        if not isinstance(context.task, ContextTask):
+            raise IntegrityViolation("historical context task is invalid")
+        task_data = context.task.data
+        if not isinstance(task_data, dict) or not _analysis_text(task_data.get("task_id")):
+            raise IntegrityViolation("historical context task data is invalid")
+        context_task_id = task_data["task_id"]
+        if not isinstance(context.snapshot, ContextSnapshot):
+            raise IntegrityViolation("historical context snapshot is invalid")
+        item_entries = context.snapshot.items
+        relationship_entries = context.snapshot.relationships
+        if not isinstance(item_entries, tuple) or not isinstance(relationship_entries, tuple):
+            raise IntegrityViolation("historical context snapshot is invalid")
+        item_ids: set[str] = set()
+        for entry in item_entries:
+            if not isinstance(entry, ContextItem):
+                raise IntegrityViolation("historical context item is invalid")
+            data = entry.data
+            if not isinstance(data, dict) or not _analysis_text(data.get("item_id")):
+                raise IntegrityViolation("historical context item is invalid")
+            item_ids.add(data["item_id"])
+        if item_id not in item_ids:
+            raise ItemNotFound(item_id)
+        relationships = []
+        for entry in relationship_entries:
+            if not isinstance(entry, ContextRelationship):
+                raise IntegrityViolation("historical context relationship is invalid")
+            data = entry.data
+            if not isinstance(data, dict):
+                raise IntegrityViolation("historical context relationship is invalid")
+            relationships.append(data)
+        _validate_analysis_relationships(context_task_id, item_ids, relationships)
+        if analysis == "direct_impact":
+            candidates = []
+            for relationship in relationships:
+                if relationship["status"] != "ACTIVE":
+                    continue
+                candidate = _impact_candidate(item_id, relationship)
+                if candidate is not None:
+                    candidates.append(candidate)
+            return sorted(candidates, key=lambda value: (value["affected_item_id"], value["relationship_id"]))
+        graph_analysis = "impact" if analysis == "transitive_impact" else "dependencies"
+        effective_depth = 1 if analysis == "direct_dependencies" else max_depth
+        return _run_analysis(item_id, relationships, graph_analysis, max_depth=effective_depth, max_nodes=max_nodes)
 
     def reconstruct_context(self, *, task_id: str, include_events: bool = False, event_after_sequence: int = 0, event_limit: int | None = None) -> ContextObject:
         if type(include_events) is not bool:

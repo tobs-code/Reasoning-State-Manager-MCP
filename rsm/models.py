@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 
 class ItemType(StrEnum):
@@ -170,6 +170,30 @@ class HistoricalContextObject:
     current_watermark: int
     task: ContextTask
     snapshot: ContextSnapshot
+
+
+@dataclass(frozen=True)
+class DependencyResult:
+    item_id: str
+    distance: int
+    path_item_ids: tuple[str, ...]
+    path_relationship_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ImpactResult:
+    affected_item_id: str
+    distance: int
+    path_item_ids: tuple[str, ...]
+    path_relationship_ids: tuple[str, ...]
+
+
+class AnalysisResult(NamedTuple):
+    """Unveränderliches Ergebnisobjekt für Dependency- und Impact-Graph-Analysen."""
+    analysis_id: Literal["dependencies", "impact"]
+    start_item_id: str
+    results: tuple[DependencyResult | ImpactResult, ...]
+    complete: bool
 
 
 @dataclass(frozen=True)
