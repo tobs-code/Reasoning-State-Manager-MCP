@@ -284,6 +284,26 @@ _LIST_TASKS_LIMIT_DEFAULT = 100
 _LIST_TASKS_LIMIT_MAX = 1000
 _TASK_LIST_CONTRACT_VERSIONS = {"task_list": 1}
 
+# AnalyzeItemGraphRequest (Phase 10, docs/rsm-phase-10-graph-analysis-spec.md):
+# read-only, task-scoped Item-Graph-Analyse. ``analysis`` ist das
+# case-sensitive Wire-Enum; der Core erhält die Kleinbuchstaben-Form.
+# ``max_depth``/``max_nodes`` sind hart begrenzt (kein unbounded traversal);
+# Defaults werden gateway-seitig aufgelöst und in ``limits`` gespiegelt.
+_ANALYZE_ITEM_GRAPH_REQUEST_FIELDS = {
+    "schema_version",
+    "task_id",
+    "item_id",
+    "analysis",
+    "max_depth",
+    "max_nodes",
+}
+_ANALYZE_ITEM_GRAPH_ANALYSES = {"DEPENDENCIES": "dependencies", "IMPACT": "impact"}
+_ANALYZE_ITEM_GRAPH_MAX_DEPTH_DEFAULT = 64
+_ANALYZE_ITEM_GRAPH_MAX_DEPTH_MAX = 1000
+_ANALYZE_ITEM_GRAPH_MAX_NODES_DEFAULT = 500
+_ANALYZE_ITEM_GRAPH_MAX_NODES_MAX = 1000
+_ITEM_GRAPH_ANALYSIS_CONTRACT_VERSIONS = {"item_graph_analysis": 1}
+
 _VALIDATION_CONTRACT_VERSIONS = {
     "context_document": 1,
     "change_request": 1,
@@ -461,6 +481,22 @@ class AgentGateway:
     def list_tasks(self, request: Mapping | str | bytes) -> dict[str, Any]:
         try:
             return self._list_tasks(request)
+        except _Reject as exc:
+            return _error_document(exc.code, str(exc), exc.details)
+        except RequestTooLarge as exc:
+            return _error_document("REQUEST_TOO_LARGE", str(exc))
+        except ContextTooLarge as exc:
+            return _error_document("CONTEXT_TOO_LARGE", str(exc))
+        except ValidationError as exc:
+            return _error_document("VALIDATION_ERROR", str(exc))
+        except Exception:
+            return _error_document(
+                "INTERNAL_ERROR", "internal error", {"internal": True}
+            )
+
+    def analyze_item_graph(self, request: Mapping | str | bytes) -> dict[str, Any]:
+        try:
+            return self._analyze_item_graph(request)
         except _Reject as exc:
             return _error_document(exc.code, str(exc), exc.details)
         except RequestTooLarge as exc:
@@ -778,6 +814,152 @@ class AgentGateway:
             ],
         }
         return document
+
+    # ------------------------------------------------------------------
+    # analyze_item_graph (Phase 10, rein lesend)
+    # ------------------------------------------------------------------
+
+    def _analyze_item_graph(self, request: Mapping | str | bytes) -> dict[str, Any]:
+        document_in = self._parse_input(request)
+        req = self._validate_analyze_item_graph_request(document_in)
+        try:
+            graph = self._manager.analyze_item_graph(
+                task_id=req["task_id"],
+                item_id=req["item_id"],
+                analysis=req["analysis_core"],
+                max_depth=req["max_depth"],
+                max_nodes=req["max_nodes"],
+            )
+        except ItemNotFound as exc:
+            # Lokales Mapping (Spec §7.2): der geteilte _map_storage_error
+            # bleibt unverändert; ItemNotFound ist nur auf diesem Pfad
+            # erreichbar und darf nicht als INTERNAL_ERROR erscheinen.
+            raise _Reject("ITEM_NOT_FOUND", str(exc) or "item not found") from exc
+        except Exception as exc:
+            raise _map_storage_error(exc) from exc
+        return self._item_graph_analysis_document(req, graph)
+
+    def _validate_analyze_item_graph_request(
+        self, doc: dict[str, Any]
+    ) -> dict[str, Any]:
+        _check_fields(
+            doc, _ANALYZE_ITEM_GRAPH_REQUEST_FIELDS, "analyze_item_graph request"
+        )
+        schema_version = _require_int(doc, "schema_version")
+        if schema_version != 1:
+            raise _Reject(
+                "UNSUPPORTED_SCHEMA_VERSION", "unsupported schema_version"
+            )
+        task_id = _require_id(doc, "task_id")
+        item_id = _require_id(doc, "item_id")
+        analysis = _require_str(doc, "analysis")
+        if analysis not in _ANALYZE_ITEM_GRAPH_ANALYSES:
+            raise _Reject("VALIDATION_ERROR", "invalid analysis")
+        max_depth = doc.get("max_depth")
+        if max_depth is None:
+            max_depth = _ANALYZE_ITEM_GRAPH_MAX_DEPTH_DEFAULT
+        elif (
+            type(max_depth) is not int
+            or not 0 <= max_depth <= _ANALYZE_ITEM_GRAPH_MAX_DEPTH_MAX
+        ):
+            raise _Reject(
+                "VALIDATION_ERROR",
+                "max_depth must be an int between 0 and "
+                f"{_ANALYZE_ITEM_GRAPH_MAX_DEPTH_MAX}",
+            )
+        max_nodes = doc.get("max_nodes")
+        if max_nodes is None:
+            max_nodes = _ANALYZE_ITEM_GRAPH_MAX_NODES_DEFAULT
+        elif (
+            type(max_nodes) is not int
+            or not 1 <= max_nodes <= _ANALYZE_ITEM_GRAPH_MAX_NODES_MAX
+        ):
+            raise _Reject(
+                "VALIDATION_ERROR",
+                "max_nodes must be an int between 1 and "
+                f"{_ANALYZE_ITEM_GRAPH_MAX_NODES_MAX}",
+            )
+        return {
+            "task_id": task_id,
+            "item_id": item_id,
+            "analysis": analysis,
+            "analysis_core": _ANALYZE_ITEM_GRAPH_ANALYSES[analysis],
+            "max_depth": max_depth,
+            "max_nodes": max_nodes,
+        }
+
+    def _item_graph_analysis_document(
+        self, req: dict[str, Any], graph: Any
+    ) -> dict[str, Any]:
+        analysis_result = graph.result
+        results = []
+        for entry in analysis_result.results:
+            if analysis_result.analysis_id == "dependencies":
+                results.append(
+                    {
+                        "item_id": entry.item_id,
+                        "distance": entry.distance,
+                        "path_item_ids": list(entry.path_item_ids),
+                        "path_relationship_ids": list(
+                            entry.path_relationship_ids
+                        ),
+                    }
+                )
+            else:
+                results.append(
+                    {
+                        "affected_item_id": entry.affected_item_id,
+                        "distance": entry.distance,
+                        "path_item_ids": list(entry.path_item_ids),
+                        "path_relationship_ids": list(
+                            entry.path_relationship_ids
+                        ),
+                    }
+                )
+        return {
+            "schema_version": 1,
+            "kind": "ITEM_GRAPH_ANALYSIS",
+            "task_id": req["task_id"],
+            "item_id": req["item_id"],
+            "analysis": req["analysis"],
+            "evaluated_at_sequence": graph.evaluated_at_sequence,
+            "results": results,
+            "result_count": len(results),
+            "complete": analysis_result.complete,
+            "incomplete_reasons": list(graph.incomplete_reasons),
+            "limits": {
+                "max_depth": req["max_depth"],
+                "max_nodes": req["max_nodes"],
+            },
+            "consistency": "single_read_snapshot",
+            "contract_versions": dict(_ITEM_GRAPH_ANALYSIS_CONTRACT_VERSIONS),
+            "trust": {
+                "state_origin": "RSM_PROJECTION",
+                "content_trust": "NO_AGENT_CONTENT",
+                "note": (
+                    "results contain RSM projection identifiers and paths "
+                    "only — no item content, evidence, or agent-supplied "
+                    "text; no untrusted_scope field is emitted because the "
+                    "payload contains no agent-supplied content at all"
+                ),
+            },
+            "limitations": [
+                "Only ACTIVE relationships are traversed; REVOKED "
+                "relationships are invisible to this analysis — use "
+                "rsm_get_context for the full relationship state",
+                "DEPENDENCIES follows ACTIVE DEPENDS_ON/REQUIRES edges in "
+                "source-to-target direction only; IMPACT follows them "
+                "reversed plus RELATES_TO/CONTRADICTS in both directions",
+                "Results express structural reachability only — not "
+                "causality, necessity, truth, or any status "
+                "interpretation",
+                "complete=false means results are a subset truncated by "
+                "the reported incomplete_reasons; narrow the bounds or "
+                "scope and retry",
+                "Each reachable item carries one canonical shortest "
+                "witness path, not all possible paths",
+            ],
+        }
 
     # ------------------------------------------------------------------
     # submit_change_request

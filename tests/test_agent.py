@@ -3588,5 +3588,491 @@ class ListTasksGatewayTests(AgentGatewayBase):
         self.assertNotIn(sensitive, json.dumps(result))
 
 
+class AnalyzeItemGraphGatewayTests(AgentGatewayBase):
+    """Gateway-Pfad für das read-only Item-Graph-Analyse-Tool
+    (docs/rsm-phase-10-graph-analysis-spec.md)."""
+
+    def _graph_request(self, item_id: str, **overrides) -> dict:
+        doc = {
+            "schema_version": 1,
+            "task_id": self.task_id,
+            "item_id": item_id,
+            "analysis": "DEPENDENCIES",
+        }
+        doc.update(overrides)
+        return doc
+
+    def _chain(self, *keys: str) -> dict:
+        """Erzeugt Items ``key`` und Ketten-Edges key[i] DEPENDS_ON key[i+1]."""
+        items = {k: self._item(k) for k in keys}
+        rels = {}
+        ordered = [items[k] for k in keys]
+        for i, key in enumerate(keys[:-1]):
+            rels[key] = self.rsm.create_relationship(
+                idempotency_key=f"rel-{key}",
+                source_item_id=ordered[i]["item_id"],
+                target_item_id=ordered[i + 1]["item_id"],
+                relation_type="DEPENDS_ON",
+                reason="dep",
+                actor="agent-1",
+            )
+        return {"items": items, "rels": rels}
+
+    def _state_dump(self) -> dict:
+        dump = {}
+        for table in (
+            "tasks", "items", "evidence", "item_evidence",
+            "relationships", "events", "idempotency_records",
+        ):
+            rows = self.store.connection.execute(
+                f"SELECT * FROM {table} ORDER BY 1, 2"
+            ).fetchall()
+            dump[table] = [tuple(row) for row in rows]
+        return dump
+
+    def _watermark(self) -> int:
+        return self.rsm.get_snapshot(self.task_id).task["last_event_seq"]
+
+    # -- G1: Erfolgspfade beider Modi --------------------------------------
+
+    def test_dependencies_happy_path_response_contract(self):
+        fx = self._chain("a", "b")
+        a, b = fx["items"]["a"], fx["items"]["b"]
+        rel = fx["rels"]["a"]
+
+        result = self.gw.analyze_item_graph(
+            self._graph_request(a["item_id"])
+        )
+
+        self.assertEqual(result["schema_version"], 1)
+        self.assertEqual(result["kind"], "ITEM_GRAPH_ANALYSIS")
+        self.assertEqual(result["task_id"], self.task_id)
+        self.assertEqual(result["item_id"], a["item_id"])
+        self.assertEqual(result["analysis"], "DEPENDENCIES")
+        self.assertEqual(result["evaluated_at_sequence"], self._watermark())
+        self.assertEqual(result["result_count"], 1)
+        self.assertEqual(len(result["results"]), 1)
+        entry = result["results"][0]
+        self.assertEqual(
+            set(entry),
+            {"item_id", "distance", "path_item_ids", "path_relationship_ids"},
+        )
+        self.assertEqual(entry["item_id"], b["item_id"])
+        self.assertEqual(entry["distance"], 1)
+        self.assertEqual(
+            entry["path_item_ids"], [a["item_id"], b["item_id"]]
+        )
+        self.assertEqual(
+            entry["path_relationship_ids"], [rel["relationship_id"]]
+        )
+        self.assertIs(result["complete"], True)
+        self.assertEqual(result["incomplete_reasons"], [])
+        self.assertEqual(
+            result["limits"], {"max_depth": 64, "max_nodes": 500}
+        )
+        self.assertEqual(
+            result["consistency"], "single_read_snapshot"
+        )
+        self.assertEqual(
+            result["contract_versions"], {"item_graph_analysis": 1}
+        )
+        self.assertEqual(result["trust"]["state_origin"], "RSM_PROJECTION")
+        self.assertEqual(result["trust"]["content_trust"], "NO_AGENT_CONTENT")
+        self.assertNotIn("untrusted_scope", result["trust"])
+        self.assertTrue(result["limitations"])
+        self.assertNotIn("ok", result)
+        self.assertNotIn("error", result)
+
+    def test_impact_mode_uses_affected_item_id_field(self):
+        fx = self._chain("a", "b")
+        a, b = fx["items"]["a"], fx["items"]["b"]
+
+        # b wird von a depended on → IMPACT von b erreicht a (umgekehrt).
+        result = self.gw.analyze_item_graph(
+            self._graph_request(b["item_id"], analysis="IMPACT")
+        )
+
+        self.assertEqual(result["analysis"], "IMPACT")
+        self.assertEqual(result["result_count"], 1)
+        entry = result["results"][0]
+        self.assertEqual(
+            set(entry),
+            {"affected_item_id", "distance", "path_item_ids",
+             "path_relationship_ids"},
+        )
+        self.assertEqual(entry["affected_item_id"], a["item_id"])
+        self.assertNotIn("item_id", entry)
+
+    # -- G2: max_depth -------------------------------------------------------
+
+    def test_max_depth_defaults_and_boundaries(self):
+        fx = self._chain("a", "b", "c")
+        a, b, c = (fx["items"][k] for k in "abc")
+
+        # Default: 64 — ganze Kette sichtbar.
+        result = self.gw.analyze_item_graph(self._graph_request(a["item_id"]))
+        self.assertEqual(result["limits"]["max_depth"], 64)
+        self.assertEqual(
+            [(e["item_id"], e["distance"]) for e in result["results"]],
+            [(b["item_id"], 1), (c["item_id"], 2)],
+        )
+        self.assertIs(result["complete"], True)
+
+        # max_depth=1: nur direkter Nachbar, Tiefe begrenzt → unvollständig.
+        depth1 = self.gw.analyze_item_graph(
+            self._graph_request(a["item_id"], max_depth=1)
+        )
+        self.assertEqual([e["item_id"] for e in depth1["results"]], [b["item_id"]])
+        self.assertIs(depth1["complete"], False)
+        self.assertEqual(depth1["incomplete_reasons"], ["max_depth"])
+
+        # max_depth=1000: zulässige Obergrenze.
+        ok = self.gw.analyze_item_graph(
+            self._graph_request(a["item_id"], max_depth=1000)
+        )
+        self.assertEqual(ok["limits"]["max_depth"], 1000)
+        self.assertIs(ok["complete"], True)
+
+    def test_max_depth_zero_returns_empty_incomplete(self):
+        fx = self._chain("a", "b")
+        a = fx["items"]["a"]
+        result = self.gw.analyze_item_graph(
+            self._graph_request(a["item_id"], max_depth=0)
+        )
+        self.assertEqual(result["results"], [])
+        self.assertEqual(result["result_count"], 0)
+        self.assertIs(result["complete"], False)
+        self.assertEqual(result["incomplete_reasons"], ["max_depth"])
+
+    def test_max_depth_null_uses_default(self):
+        fx = self._chain("a", "b")
+        a = fx["items"]["a"]
+        result = self.gw.analyze_item_graph(
+            self._graph_request(a["item_id"], max_depth=None)
+        )
+        self.assertEqual(result["limits"]["max_depth"], 64)
+
+    def test_max_depth_invalid_values_rejected(self):
+        a = self._item("a")
+        for bad in (-1, 1001, True, False, 1.5, "3", [1]):
+            result = self.gw.analyze_item_graph(
+                self._graph_request(a["item_id"], max_depth=bad)
+            )
+            self.assertEqual(result["ok"], False, repr(bad))
+            self.assertEqual(
+                result["error"]["code"], "VALIDATION_ERROR", repr(bad)
+            )
+
+    # -- G3: max_nodes --------------------------------------------------------
+
+    def test_max_nodes_defaults_and_boundaries(self):
+        a = self._item("a")
+        # Default 500 — volles Ergebnis.
+        result = self.gw.analyze_item_graph(self._graph_request(a["item_id"]))
+        self.assertEqual(result["limits"]["max_nodes"], 500)
+
+        ok = self.gw.analyze_item_graph(
+            self._graph_request(a["item_id"], max_nodes=1000)
+        )
+        self.assertEqual(ok["limits"]["max_nodes"], 1000)
+
+    def test_max_nodes_one_reports_max_nodes_reason(self):
+        fx = self._chain("a", "b")
+        a = fx["items"]["a"]
+        result = self.gw.analyze_item_graph(
+            self._graph_request(a["item_id"], max_nodes=1)
+        )
+        self.assertEqual(result["results"], [])
+        self.assertIs(result["complete"], False)
+        self.assertEqual(result["incomplete_reasons"], ["max_nodes"])
+
+    def test_max_nodes_null_uses_default(self):
+        a = self._item("a")
+        result = self.gw.analyze_item_graph(
+            self._graph_request(a["item_id"], max_nodes=None)
+        )
+        self.assertEqual(result["limits"]["max_nodes"], 500)
+
+    def test_max_nodes_invalid_values_rejected(self):
+        a = self._item("a")
+        for bad in (0, -1, 1001, True, False, 2.0, "5", [1]):
+            result = self.gw.analyze_item_graph(
+                self._graph_request(a["item_id"], max_nodes=bad)
+            )
+            self.assertEqual(result["ok"], False, repr(bad))
+            self.assertEqual(
+                result["error"]["code"], "VALIDATION_ERROR", repr(bad)
+            )
+
+    # -- G4: Truncation-Determinismus ------------------------------------------
+
+    def test_truncation_is_deterministic_and_canonical(self):
+        a, b, c, d = (self._item(k) for k in "abcd")
+        for key, s, t in (("ab", a, b), ("ac", a, c), ("ad", a, d)):
+            self.rsm.create_relationship(
+                idempotency_key=f"rel-{key}",
+                source_item_id=s["item_id"], target_item_id=t["item_id"],
+                relation_type="DEPENDS_ON", reason="dep", actor="agent-1",
+            )
+        first = self.gw.analyze_item_graph(
+            self._graph_request(a["item_id"], max_nodes=2)
+        )
+        second = self.gw.analyze_item_graph(
+            self._graph_request(a["item_id"], max_nodes=2)
+        )
+        self.assertEqual(first, second)
+        # Kanonisches Prefix: genau ein Level-1-Kind (kleinste ID gewinnt).
+        self.assertEqual(first["result_count"], 1)
+        expected = min(b["item_id"], c["item_id"], d["item_id"])
+        self.assertEqual(first["results"][0]["item_id"], expected)
+        self.assertIs(first["complete"], False)
+        self.assertEqual(first["incomplete_reasons"], ["max_nodes"])
+
+    # -- G5: complete / incomplete_reasons --------------------------------------
+
+    def test_complete_and_reasons_semantics(self):
+        # Vollständig explorierbar → complete, keine Gründe.
+        fx = self._chain("a", "b")
+        a = fx["items"]["a"]
+        full = self.gw.analyze_item_graph(self._graph_request(a["item_id"]))
+        self.assertIs(full["complete"], True)
+        self.assertEqual(full["incomplete_reasons"], [])
+
+        # Tiefen-Schnitt.
+        fx2 = self._chain("x", "y", "z")
+        depth = self.gw.analyze_item_graph(
+            self._graph_request(fx2["items"]["x"]["item_id"], max_depth=1)
+        )
+        self.assertIs(depth["complete"], False)
+        self.assertEqual(depth["incomplete_reasons"], ["max_depth"])
+
+        # Knoten-Schnitt.
+        nodes = self.gw.analyze_item_graph(
+            self._graph_request(fx2["items"]["x"]["item_id"], max_nodes=2)
+        )
+        self.assertIs(nodes["complete"], False)
+        self.assertEqual(nodes["incomplete_reasons"], ["max_nodes"])
+
+        # Beide Grenzen gleichzeitig.
+        p, q, r, s, t = (self._item(k) for k in "pqrst")
+        for key, src, dst in (
+            ("pq", p, q), ("pr", p, r), ("qs", q, s), ("rt", r, t),
+        ):
+            self.rsm.create_relationship(
+                idempotency_key=f"rel-{key}",
+                source_item_id=src["item_id"], target_item_id=dst["item_id"],
+                relation_type="DEPENDS_ON", reason="dep", actor="agent-1",
+            )
+        both = self.gw.analyze_item_graph(
+            self._graph_request(p["item_id"], max_depth=1, max_nodes=2)
+        )
+        self.assertIs(both["complete"], False)
+        self.assertEqual(
+            both["incomplete_reasons"], ["max_depth", "max_nodes"]
+        )
+
+        # Isoliertes Item: erfolgreiches Leerergebnis.
+        lonely = self._item("lonely")
+        empty = self.gw.analyze_item_graph(
+            self._graph_request(lonely["item_id"])
+        )
+        self.assertEqual(empty["results"], [])
+        self.assertEqual(empty["result_count"], 0)
+        self.assertIs(empty["complete"], True)
+        self.assertEqual(empty["incomplete_reasons"], [])
+
+    # -- G6: Fehlerpfade --------------------------------------------------------
+
+    def test_missing_task_rejected(self):
+        a = self._item("a")
+        result = self.gw.analyze_item_graph(
+            self._graph_request(a["item_id"], task_id="no-such-task")
+        )
+        self.assertEqual(result["ok"], False)
+        self.assertEqual(result["error"]["code"], "TASK_NOT_FOUND")
+
+    def test_missing_and_cross_task_item_rejected_as_item_not_found(self):
+        a = self._item("a")
+        missing = self.gw.analyze_item_graph(
+            self._graph_request("no-such-item")
+        )
+        self.assertEqual(missing["ok"], False)
+        self.assertEqual(missing["error"]["code"], "ITEM_NOT_FOUND")
+
+        other = self.rsm.create_task(idempotency_key="other", title="O")
+        foreign = self.rsm.add_item(
+            idempotency_key="foreign", task_id=other["task_id"],
+            item_type="FACT", content="f",
+        )
+        cross = self.gw.analyze_item_graph(
+            self._graph_request(foreign["item_id"])
+        )
+        self.assertEqual(cross["ok"], False)
+        self.assertEqual(cross["error"]["code"], "ITEM_NOT_FOUND")
+
+    def test_invalid_analysis_rejected(self):
+        a = self._item("a")
+        for bad in ("dependencies", "Dependencies", "IMPACT ", "nonsense", "", 1, None):
+            result = self.gw.analyze_item_graph(
+                self._graph_request(a["item_id"], analysis=bad)
+            )
+            self.assertEqual(result["ok"], False, repr(bad))
+            self.assertEqual(
+                result["error"]["code"], "VALIDATION_ERROR", repr(bad)
+            )
+
+    def test_request_level_validation(self):
+        a = self._item("a")
+        # Unbekanntes Feld.
+        result = self.gw.analyze_item_graph(
+            self._graph_request(a["item_id"], extra=1)
+        )
+        self.assertEqual(result["error"]["code"], "UNKNOWN_FIELD")
+
+        # schema_version-Varianten.
+        for version in (0, 2, -1):
+            result = self.gw.analyze_item_graph(
+                self._graph_request(a["item_id"], schema_version=version)
+            )
+            self.assertEqual(
+                result["error"]["code"], "UNSUPPORTED_SCHEMA_VERSION",
+                repr(version),
+            )
+        for version in ("1", 1.0, True, None):
+            result = self.gw.analyze_item_graph(
+                self._graph_request(a["item_id"], schema_version=version)
+            )
+            self.assertEqual(
+                result["error"]["code"], "VALIDATION_ERROR", repr(version)
+            )
+
+        # Fehlende Pflichtfelder.
+        for field in ("task_id", "item_id", "analysis"):
+            doc = self._graph_request(a["item_id"])
+            del doc[field]
+            result = self.gw.analyze_item_graph(doc)
+            self.assertEqual(result["ok"], False, field)
+            self.assertEqual(
+                result["error"]["code"], "VALIDATION_ERROR", field
+            )
+
+        # Ungültige IDs.
+        for field, bad in (("task_id", ""), ("item_id", ""), ("item_id", 5)):
+            doc = self._graph_request(a["item_id"])
+            doc[field] = bad
+            result = self.gw.analyze_item_graph(doc)
+            self.assertEqual(result["ok"], False, (field, bad))
+            self.assertEqual(
+                result["error"]["code"], "VALIDATION_ERROR", (field, bad)
+            )
+
+    def test_transport_validation(self):
+        for raw in ("{not json", "[1,2]", '"text"', "42", "null"):
+            result = self.gw.analyze_item_graph(raw)
+            self.assertEqual(result["ok"], False, raw)
+            self.assertEqual(
+                result["error"]["code"], "VALIDATION_ERROR", raw
+            )
+        # Duplikat-Schlüssel.
+        text = '{"schema_version":1,"task_id":"a","task_id":"b"}'
+        json.loads(text)
+        for payload in (text, text.encode("utf-8")):
+            result = self.gw.analyze_item_graph(payload)
+            self.assertEqual(result["ok"], False)
+            self.assertEqual(
+                result["error"]["code"], "VALIDATION_ERROR"
+            )
+            self.assertIn("duplicate", result["error"]["message"])
+        # NaN/Infinity.
+        for literal in ("NaN", "Infinity", "-Infinity"):
+            text = '{"schema_version":1,"probe":' + literal + "}"
+            result = self.gw.analyze_item_graph(text)
+            self.assertEqual(
+                result["error"]["code"], "VALIDATION_ERROR", literal
+            )
+
+    def test_oversized_request_rejected(self):
+        a = self._item("a")
+        gw = AgentGateway(
+            self.rsm, limits=ContextLimits(max_request_bytes=64)
+        )
+        result = gw.analyze_item_graph(
+            json.dumps(self._graph_request(a["item_id"]))
+        )
+        self.assertEqual(result["error"]["code"], "REQUEST_TOO_LARGE")
+
+    # -- G7: Read-only ----------------------------------------------------------
+
+    def test_analysis_mutates_nothing_including_error_paths(self):
+        fx = self._chain("a", "b")
+        a = fx["items"]["a"]
+        before = self._state_dump()
+        replay_before = self.rsm.verify_replay(task_id=self.task_id)
+
+        ok = self.gw.analyze_item_graph(self._graph_request(a["item_id"]))
+        self.assertEqual(ok["kind"], "ITEM_GRAPH_ANALYSIS")
+        truncated = self.gw.analyze_item_graph(
+            self._graph_request(a["item_id"], max_depth=0)
+        )
+        self.assertIs(truncated["complete"], False)
+        # Fehlerpfade.
+        self.gw.analyze_item_graph(self._graph_request("missing-item"))
+        self.gw.analyze_item_graph(
+            self._graph_request(a["item_id"], task_id="missing-task")
+        )
+        self.gw.analyze_item_graph("{broken")
+
+        self.assertEqual(self._state_dump(), before)
+        replay_after = self.rsm.verify_replay(task_id=self.task_id)
+        self.assertTrue(replay_after.consistent)
+        self.assertEqual(
+            replay_after.event_count, replay_before.event_count
+        )
+
+    # -- G8: Snapshot-Semantik ----------------------------------------------------
+
+    def test_evaluated_at_sequence_tracks_task_watermark(self):
+        fx = self._chain("a", "b")
+        a = fx["items"]["a"]
+        first = self.gw.analyze_item_graph(self._graph_request(a["item_id"]))
+        self.assertEqual(
+            first["evaluated_at_sequence"], self._watermark()
+        )
+        self._item("later")
+        second = self.gw.analyze_item_graph(self._graph_request(a["item_id"]))
+        self.assertEqual(
+            second["evaluated_at_sequence"], self._watermark()
+        )
+        self.assertEqual(
+            second["evaluated_at_sequence"],
+            first["evaluated_at_sequence"] + 1,
+        )
+
+    # -- G9: Determinismus ---------------------------------------------------------
+
+    def test_deterministic_response(self):
+        fx = self._chain("a", "b", "c")
+        a = fx["items"]["a"]
+        first = self.gw.analyze_item_graph(self._graph_request(a["item_id"]))
+        second = self.gw.analyze_item_graph(self._graph_request(a["item_id"]))
+        self.assertEqual(first, second)
+        self.assertEqual(
+            json.dumps(first, sort_keys=True),
+            json.dumps(second, sort_keys=True),
+        )
+
+    # -- G10: Mapping/bytes-Eingabe -------------------------------------------------
+
+    def test_mapping_and_bytes_input_accepted(self):
+        fx = self._chain("a", "b")
+        a = fx["items"]["a"]
+        payload = self._graph_request(a["item_id"])
+        for request in (payload, json.dumps(payload).encode("utf-8")):
+            with self.subTest(kind=type(request).__name__):
+                result = self.gw.analyze_item_graph(request)
+                self.assertEqual(result["kind"], "ITEM_GRAPH_ANALYSIS")
+                self.assertEqual(result["item_id"], a["item_id"])
+
+
 if __name__ == "__main__":
     unittest.main()

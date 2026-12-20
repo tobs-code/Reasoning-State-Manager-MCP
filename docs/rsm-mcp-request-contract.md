@@ -1,6 +1,6 @@
 # RSM MCP Request Contract
 
-**Authoritative wire contract for the six MCP tools.** This document describes
+**Authoritative wire contract for the seven MCP tools.** This document describes
 exactly what an MCP client must send so that requests are accepted without
 trial-and-error probing of validation errors. It was verified against the
 implementation (`rsm/agent.py`, `rsm/core.py`, `rsm/models.py`,
@@ -534,7 +534,7 @@ Success response:
   execution.
 - Relevant error codes: `TASK_NOT_FOUND` (unknown task),
   `INTEGRITY_VIOLATION` (any detected inconsistency), plus the generic
-  request/storage codes in §11.
+  request/storage codes in §12.
 
 ## 10. `rsm_list_tasks` — ListTasksRequest
 
@@ -622,10 +622,143 @@ Field semantics:
   `next_cursor: null`.
 - Relevant error codes: `VALIDATION_ERROR`, `UNKNOWN_FIELD`,
   `UNSUPPORTED_SCHEMA_VERSION`, `REQUEST_TOO_LARGE`, plus the generic
-  storage codes in §11. `TASK_NOT_FOUND` is **not** reachable — the tool
+  storage codes in §12. `TASK_NOT_FOUND` is **not** reachable — the tool
   never resolves a single task.
 
-## 11. Error codes (structured, inside the response — not transport errors)
+## 11. `rsm_analyze_item_graph` — AnalyzeItemGraphRequest
+
+Read-only, task-scoped structural analysis of the item relationship graph
+(Phase 10). Explores which items an item depends on (`DEPENDENCIES`) or
+which items are structurally reachable as potentially affected (`IMPACT`).
+Never mutates state, writes no events, records no idempotency entries.
+
+| Field | Required | Type | Constraints | Description |
+|---|---|---|---|---|
+| `schema_version` | yes | int | must be `1` | Contract version |
+| `task_id` | yes | str | non-empty | Task owning the item and the graph |
+| `item_id` | yes | str | non-empty; must exist **and belong to `task_id`** | Start item of the traversal |
+| `analysis` | yes | str | exactly `"DEPENDENCIES"` or `"IMPACT"` (case-sensitive) | Traversal mode |
+| `max_depth` | no | int | `0..1000`, default `64`; `null` ≡ omitted | Maximum hops from the start item |
+| `max_nodes` | no | int | `1..1000`, default `500`; `null` ≡ omitted | Maximum confirmed nodes **including the start item** |
+
+No other fields are allowed. `max_depth`/`max_nodes` are strictly typed:
+`true`, `1.0`, `"5"` are rejected with `VALIDATION_ERROR`. The `analysis`
+enum is exact uppercase — `"dependencies"`, `"Dependencies"`, `"IMPACT "`
+are rejected; there is no case folding.
+
+```json
+{"schema_version": 1, "task_id": "<task_id>", "item_id": "<item_id>",
+ "analysis": "IMPACT", "max_depth": 3, "max_nodes": 200}
+```
+
+### Mode semantics (normative)
+
+The two modes are **genuinely different traversals**, not inverses:
+
+- `DEPENDENCIES`: follows ACTIVE `DEPENDS_ON`/`REQUIRES` edges in
+  `source → target` direction — the items this item directly or
+  transitively depends on/requires. `RELATES_TO`/`CONTRADICTS` edges do
+  not participate.
+- `IMPACT`: follows ACTIVE `DEPENDS_ON`/`REQUIRES` edges **reversed**
+  (`target → source`: who depends on/requires this item) plus ACTIVE
+  `RELATES_TO`/`CONTRADICTS` edges in both directions (symmetric class).
+
+Only `status == "ACTIVE"` relationships are traversed; REVOKED edges are
+invisible (they remain visible via `rsm_get_context`). Cycles terminate —
+each node is confirmed once. Parallel edges collapse into candidate
+paths; each reachable item carries **one canonical shortest witness
+path** (`path_item_ids` start…end inclusive, `path_relationship_ids`
+same length), not all paths. The start item itself is never a result
+entry.
+
+### Bounds and `complete`
+
+- `max_depth` = maximum path length in hops; `distance` = hop count
+  (direct neighbors have `distance == 1`). `max_depth=0` is legal.
+- `max_nodes` counts the start item as one confirmed node; truncation
+  keeps the canonical prefix deterministically.
+- `complete=true` means the traversal explored every node reachable
+  under the requested bounds. `complete=false` is **not an error** —
+  `results` is then a subset and `incomplete_reasons` states exactly
+  which bound(s) truncated it.
+
+Success response:
+
+```json
+{
+  "schema_version": 1,
+  "kind": "ITEM_GRAPH_ANALYSIS",
+  "task_id": "<task_id>",
+  "item_id": "<item_id>",
+  "analysis": "IMPACT",
+  "evaluated_at_sequence": 15,
+  "results": [
+    {"affected_item_id": "<item_id>", "distance": 1,
+     "path_item_ids": ["<start>", "<item_id>"],
+     "path_relationship_ids": ["<rel_id>"]}
+  ],
+  "result_count": 1,
+  "complete": true,
+  "incomplete_reasons": [],
+  "limits": {"max_depth": 3, "max_nodes": 200},
+  "consistency": "single_read_snapshot",
+  "contract_versions": {"item_graph_analysis": 1},
+  "trust": {"state_origin": "RSM_PROJECTION",
+            "content_trust": "NO_AGENT_CONTENT",
+            "note": "..."},
+  "limitations": ["..."]
+}
+```
+
+Field semantics:
+
+- `results[]` entries carry the **per-mode core field name**:
+  `item_id` for `DEPENDENCIES`, `affected_item_id` for `IMPACT` — plus
+  `distance`, `path_item_ids`, `path_relationship_ids`. Sorted by
+  `(distance, item_id, path_item_ids, path_relationship_ids)` — the
+  traversal's own deterministic order.
+- `result_count` is `len(results)` — entries returned; never a total of
+  reachable nodes (unknowable under truncation).
+- `evaluated_at_sequence` is `tasks.last_event_seq` **of the same read
+  snapshot** the graph was analyzed from — the task-scoped watermark,
+  same semantics as `rsm_verify_replay`'s field. Not a database-wide
+  sequence.
+- `incomplete_reasons` is always present: empty iff `complete` is
+  `true`; otherwise a canonically ordered, deduplicated subset of
+  `["max_depth", "max_nodes"]` — `"max_nodes"` iff at least one BFS
+  candidate was excluded by node capacity; `"max_depth"` iff expansion
+  stopped at the depth bound with confirmed-but-unexpanded nodes still
+  having unconfirmed neighbors. Both may co-occur.
+- `limits` echoes the **resolved** bounds (defaults applied), so the
+  client knows exactly what `complete`/`incomplete_reasons` were
+  measured against.
+- `consistency: "single_read_snapshot"` — task row, item check, all
+  relationships and all item IDs came from one `_read_transaction`;
+  the BFS is pure computation on that snapshot. No snapshot is held
+  between requests: two consecutive calls may observe different graph
+  states.
+- An empty `results` array with `complete: true` is a successful "no
+  reachable items" answer (isolated item, or `max_depth=0` on an item
+  with no neighbors). `max_depth=0` on an item **with** neighbors
+  yields `results: []`, `complete: false`,
+  `incomplete_reasons: ["max_depth"]`.
+- The `trust` object carries `state_origin`, `content_trust`
+  (`NO_AGENT_CONTENT`) and `note` — and **omits `untrusted_scope`**,
+  because the payload contains no agent-supplied content at all.
+- `limitations` state: ACTIVE-only edges (REVOKED invisible),
+  reachability-not-causality semantics per mode, `complete=false`
+  meaning, and that results carry no truth/status interpretation.
+
+Relevant error codes: `VALIDATION_ERROR`, `UNKNOWN_FIELD`,
+`UNSUPPORTED_SCHEMA_VERSION`, `REQUEST_TOO_LARGE`, `TASK_NOT_FOUND`
+(unknown `task_id`), `ITEM_NOT_FOUND` (`item_id` missing **or belongs
+to another task**), `INTEGRITY_VIOLATION` (corrupted graph data:
+dangling endpoint, self-relationship, non-canonical symmetric
+endpoints, inconsistent revocation fields, cross-task relationship
+rows), `STORAGE_BUSY`/`STORAGE_ERROR`, `INTERNAL_ERROR`. `CONTEXT_TOO_LARGE`
+is **not** reachable (no context document is built).
+
+## 12. Error codes (structured, inside the response — not transport errors)
 
 | Code | Meaning |
 |---|---|

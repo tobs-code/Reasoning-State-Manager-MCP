@@ -30,6 +30,29 @@ def traverse(
     Returns the confirmed entries in result order and the ``complete`` flag.
     ``max_nodes`` counts the start item as a confirmed node.
     """
+    entries, complete, _reasons = traverse_detailed(
+        start_item_id, adjacency, max_depth=max_depth, max_nodes=max_nodes
+    )
+    return entries, complete
+
+
+def traverse_detailed(
+    start_item_id: str,
+    adjacency: Mapping[str, Sequence[tuple[str, str]]],
+    *,
+    max_depth: int | None = None,
+    max_nodes: int | None = None,
+) -> tuple[tuple[TraversalEntry, ...], bool, tuple[str, ...]]:
+    """Wie ``traverse``, liefert zusätzlich die kanonischen Truncation-Gründe.
+
+    Rückgabe: ``(entries, complete, incomplete_reasons)`` mit
+    ``incomplete_reasons`` als sortiertes, dedupliziertes Tupel über
+    ``{"max_depth", "max_nodes"}`` — leer genau dann, wenn ``complete``
+    wahr ist. ``"max_nodes"`` steht für mindestens einen durch die
+    Knotenkapazität verworfenen Kandidaten; ``"max_depth"`` für einen am
+    Tiefenlimit stehen gebliebenen expandierbaren Knoten mit noch
+    unbestätigten Nachbarn.
+    """
     confirmed: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
         start_item_id: ((start_item_id,), ()),
     }
@@ -72,17 +95,23 @@ def traverse(
         frontier = next_frontier
         depth += 1
 
-    complete = not excluded
-    if complete:
-        for node in confirmed:
-            if node in expanded:
-                continue
-            for neighbor, _relationship_id in adjacency.get(node, ()):
-                if neighbor not in confirmed:
-                    complete = False
-                    break
-            if not complete:
+    depth_cut = False
+    for node in confirmed:
+        if node in expanded:
+            continue
+        for neighbor, _relationship_id in adjacency.get(node, ()):
+            if neighbor not in confirmed:
+                depth_cut = True
                 break
+        if depth_cut:
+            break
+
+    complete = not excluded and not depth_cut
+    reasons = tuple(
+        reason
+        for reason, truncated in (("max_depth", depth_cut), ("max_nodes", excluded))
+        if truncated
+    )
 
     entries.sort(key=lambda entry: (entry.distance, entry.item_id, entry.path_item_ids, entry.path_relationship_ids))
-    return tuple(entries), complete
+    return tuple(entries), complete, reasons

@@ -196,6 +196,20 @@ class AnalysisResult(NamedTuple):
     complete: bool
 
 
+class GraphAnalysisResult(NamedTuple):
+    """Read-only Ergebnis der Item-Graph-Analyse (Phase 10).
+
+    Bündelt das unveränderte ``AnalysisResult`` mit dem Task-Watermark und
+    den kanonischen Truncation-Gründen. ``evaluated_at_sequence`` und
+    ``incomplete_reasons`` stammen aus demselben Read-Snapshot wie die
+    analysierten Daten; ``incomplete_reasons`` ist genau dann leer, wenn
+    ``result.complete`` wahr ist.
+    """
+    result: AnalysisResult
+    evaluated_at_sequence: int
+    incomplete_reasons: tuple[str, ...]
+
+
 @dataclass(frozen=True)
 class ReplayResult:
     task_id: str

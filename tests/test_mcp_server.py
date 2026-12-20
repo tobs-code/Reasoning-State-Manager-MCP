@@ -124,11 +124,12 @@ class MCPServerTests(unittest.TestCase):
 
     # -- tests -----------------------------------------------------------
 
-    def test_tool_inventory_exactly_six(self):
+    def test_tool_inventory_exactly_seven(self):
         tools = asyncio.run(self.server.list_tools())
         self.assertEqual(
             sorted(t.name for t in tools),
             [
+                "rsm_analyze_item_graph",
                 "rsm_create_task",
                 "rsm_execute_change_request",
                 "rsm_get_context",
@@ -160,6 +161,7 @@ class MCPServerTests(unittest.TestCase):
         self.assertEqual(
             set(tools),
             {
+                "rsm_analyze_item_graph",
                 "rsm_create_task",
                 "rsm_get_context",
                 "rsm_list_tasks",
@@ -231,6 +233,20 @@ class MCPServerTests(unittest.TestCase):
         self.assertIn("discovery", lt)
         # Kein Snapshot über mehrere Requests.
         self.assertIn("no snapshot is", lt)
+
+        ag = " ".join(tools["rsm_analyze_item_graph"].description.lower().split())
+        self.assertIn("read-only", ag)
+        self.assertIn("dependencies", ag)
+        self.assertIn("impact", ag)
+        self.assertIn("reachability", ag)
+        self.assertIn("active", ag)  # ACTIVE-only edges
+        self.assertIn("complete", ag)
+        self.assertIn("max_depth", ag)
+        self.assertIn("max_nodes", ag)
+        self.assertIn("evaluated_at_sequence", ag)
+        # Kein Wahrheits-/Genehmigungsnachweis.
+        self.assertIn("not an approval", ag)
+        self.assertIn("not a", ag)  # z. B. "not a causal"
 
         sub = tools["rsm_submit_change_request"].description.lower()
         self.assertIn("valid=true", sub)
@@ -335,6 +351,7 @@ class MCPServerTests(unittest.TestCase):
     def test_non_string_rejected_by_schema_without_gateway_call(self):
         bad_values = [123, {"a": 1}, ["x"], None, True]
         for tool_name, method in (
+            ("rsm_analyze_item_graph", "analyze_item_graph"),
             ("rsm_create_task", "create_task"),
             ("rsm_get_context", "get_context"),
             ("rsm_verify_replay", "verify_replay"),
@@ -391,6 +408,10 @@ class MCPServerTests(unittest.TestCase):
         self.assertFalse(mcp_bad.get("valid"))
 
     def test_mcp_calls_leave_no_persistent_side_effects(self):
+        item = self.rsm.add_item(
+            idempotency_key="sidefx-item", task_id=self.task_id,
+            item_type="FACT", content="sidefx",
+        )
         before = self._persistent_state()
         replay_before = self.rsm.verify_replay(task_id=self.task_id)
 
@@ -426,6 +447,23 @@ class MCPServerTests(unittest.TestCase):
             "rsm_list_tasks", {"request": json.dumps({"schema_version": 1})}
         )
         self._call("rsm_list_tasks", {"request": "{broken"})
+        self._call(
+            "rsm_analyze_item_graph",
+            {
+                "request": json.dumps(
+                    {
+                        "schema_version": 1,
+                        "task_id": self.task_id,
+                        "item_id": item["item_id"],
+                        "analysis": "DEPENDENCIES",
+                    }
+                )
+            },
+        )
+        self._call(
+            "rsm_analyze_item_graph",
+            {"request": "{broken"},
+        )
 
         self.assertEqual(self._persistent_state(), before)
         replay_after = self.rsm.verify_replay(task_id=self.task_id)
@@ -441,6 +479,7 @@ class MCPServerTests(unittest.TestCase):
         )
         tree = ast.parse(source.read_text(encoding="utf-8"))
         tool_names = {
+            "rsm_analyze_item_graph",
             "rsm_create_task",
             "rsm_get_context",
             "rsm_verify_replay",
@@ -471,6 +510,7 @@ class MCPServerTests(unittest.TestCase):
             self.assertIsInstance(call, ast.Call, node.name)
             self.assertIsInstance(call.func, ast.Attribute, node.name)
             expected = {
+                "rsm_analyze_item_graph": "analyze_item_graph",
                 "rsm_create_task": "create_task",
                 "rsm_get_context": "get_context",
                 "rsm_verify_replay": "verify_replay",
@@ -868,6 +908,149 @@ class MCPServerTests(unittest.TestCase):
         self.assertEqual(captured["request"], raw)
         self.assertEqual(result, captured["response"])
 
+    # -- rsm_analyze_item_graph (Phase 10) ------------------------------------
+
+    def _graph_doc(self, item_id: str, **overrides) -> dict:
+        doc = {
+            "schema_version": 1,
+            "task_id": self.task_id,
+            "item_id": item_id,
+            "analysis": "DEPENDENCIES",
+        }
+        doc.update(overrides)
+        return doc
+
+    def _graph_fixture(self):
+        a = self.rsm.add_item(
+            idempotency_key="ga", task_id=self.task_id,
+            item_type="FACT", content="A",
+        )
+        b = self.rsm.add_item(
+            idempotency_key="gb", task_id=self.task_id,
+            item_type="FACT", content="B",
+        )
+        rel = self.rsm.create_relationship(
+            idempotency_key="gr",
+            source_item_id=a["item_id"], target_item_id=b["item_id"],
+            relation_type="DEPENDS_ON", reason="dep", actor="agent-1",
+        )
+        return a, b, rel
+
+    def test_analyze_item_graph_schema_has_single_request_argument(self):
+        tools = asyncio.run(self.server.list_tools())
+        tool = next(
+            t for t in tools if t.name == "rsm_analyze_item_graph"
+        )
+        schema = tool.inputSchema
+        self.assertEqual(schema["type"], "object")
+        self.assertEqual(schema.get("required"), ["request"])
+        self.assertEqual(set(schema["properties"]), {"request"})
+        self.assertEqual(schema["properties"]["request"]["type"], "string")
+
+    def test_analyze_item_graph_success_response(self):
+        a, b, rel = self._graph_fixture()
+        result = self._call(
+            "rsm_analyze_item_graph",
+            {"request": json.dumps(self._graph_doc(a["item_id"]))},
+        )
+        self.assertEqual(result["schema_version"], 1)
+        self.assertEqual(result["kind"], "ITEM_GRAPH_ANALYSIS")
+        self.assertEqual(result["task_id"], self.task_id)
+        self.assertEqual(result["item_id"], a["item_id"])
+        self.assertEqual(result["analysis"], "DEPENDENCIES")
+        self.assertEqual(result["result_count"], 1)
+        entry = result["results"][0]
+        self.assertEqual(entry["item_id"], b["item_id"])
+        self.assertEqual(entry["distance"], 1)
+        self.assertEqual(
+            entry["path_relationship_ids"], [rel["relationship_id"]]
+        )
+        self.assertIs(result["complete"], True)
+        self.assertEqual(result["incomplete_reasons"], [])
+        self.assertEqual(
+            result["limits"], {"max_depth": 64, "max_nodes": 500}
+        )
+        self.assertEqual(
+            result["consistency"], "single_read_snapshot"
+        )
+        self.assertEqual(
+            result["contract_versions"], {"item_graph_analysis": 1}
+        )
+        self.assertNotIn("untrusted_scope", result["trust"])
+        self.assertNotIn("ok", result)
+        self.assertNotIn("error", result)
+
+    def test_analyze_item_graph_error_documents(self):
+        # Transport-/Schemafehler.
+        for raw in ("{broken", "[1,2]", '"text"'):
+            result = self._call(
+                "rsm_analyze_item_graph", {"request": raw}
+            )
+            self.assertIn("error", result, raw)
+            self.assertEqual(
+                result["error"]["code"], "VALIDATION_ERROR", raw
+            )
+        # Domain-Fehler bleiben strukturierte Tool-Ergebnisse.
+        result = self._call(
+            "rsm_analyze_item_graph",
+            {"request": json.dumps(self._graph_doc("missing-item"))},
+        )
+        self.assertEqual(result["error"]["code"], "ITEM_NOT_FOUND")
+        result = self._call(
+            "rsm_analyze_item_graph",
+            {
+                "request": json.dumps(
+                    self._graph_doc("x", task_id="no-such-task")
+                )
+            },
+        )
+        self.assertEqual(result["error"]["code"], "TASK_NOT_FOUND")
+        result = self._call(
+            "rsm_analyze_item_graph",
+            {
+                "request": json.dumps(
+                    self._graph_doc("x", analysis="nonsense")
+                )
+            },
+        )
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+
+    def test_analyze_item_graph_result_identical_to_gateway(self):
+        a, _b, _rel = self._graph_fixture()
+        doc = self._graph_doc(a["item_id"], max_depth=5)
+        direct = self.gw.analyze_item_graph(doc)
+        via_mcp = self._call(
+            "rsm_analyze_item_graph", {"request": json.dumps(doc)}
+        )
+        self.assertEqual(via_mcp, direct)
+        # Fehlerfall: identisches Fehlerdokument.
+        bad = self._graph_doc("missing-item")
+        self.assertEqual(
+            self._call(
+                "rsm_analyze_item_graph", {"request": json.dumps(bad)}
+            ),
+            self.gw.analyze_item_graph(bad),
+        )
+
+    def test_analyze_item_graph_passes_request_verbatim(self):
+        a, _b, _rel = self._graph_fixture()
+        raw = json.dumps(self._graph_doc(a["item_id"]))
+        captured = {}
+        real = AgentGateway.analyze_item_graph
+
+        def spy(gateway_self, request):
+            out = real(gateway_self, request)
+            captured["request"] = request
+            captured["response"] = out
+            return out
+
+        with patch.object(AgentGateway, "analyze_item_graph", spy):
+            result = self._call(
+                "rsm_analyze_item_graph", {"request": raw}
+            )
+        self.assertEqual(captured["request"], raw)
+        self.assertEqual(result, captured["response"])
+
     # -- rsm_create_task ---------------------------------------------------
 
     def _create_doc(self, key: str | None = None, **overrides) -> dict:
@@ -987,6 +1170,7 @@ class MCPServerTests(unittest.TestCase):
 
     def test_all_tools_share_single_gateway_instance(self):
         names = [
+            "rsm_analyze_item_graph",
             "rsm_create_task",
             "rsm_get_context",
             "rsm_verify_replay",
@@ -1075,6 +1259,21 @@ class MCPStdioIntegrationTests(unittest.TestCase):
                             )
                         },
                     )
+                    exe_env = json.loads(results["execute"].content[0].text)
+                    item_id = exe_env["result"]["item_id"]
+                    results["analyze"] = await session_.call_tool(
+                        "rsm_analyze_item_graph",
+                        {
+                            "request": json.dumps(
+                                {
+                                    "schema_version": 1,
+                                    "task_id": task_id,
+                                    "item_id": item_id,
+                                    "analysis": "DEPENDENCIES",
+                                }
+                            )
+                        },
+                    )
                     results["list_tasks"] = await session_.call_tool(
                         "rsm_list_tasks",
                         {"request": json.dumps({"schema_version": 1})},
@@ -1155,6 +1354,7 @@ class MCPStdioIntegrationTests(unittest.TestCase):
             self.assertEqual(
                 sorted(tool.name for tool in tools.tools),
                 [
+                    "rsm_analyze_item_graph",
                     "rsm_create_task",
                     "rsm_execute_change_request",
                     "rsm_get_context",
@@ -1219,6 +1419,7 @@ class MCPStdioIntegrationTests(unittest.TestCase):
             self.assertEqual(
                 names,
                 [
+                    "rsm_analyze_item_graph",
                     "rsm_create_task",
                     "rsm_execute_change_request",
                     "rsm_get_context",
@@ -1273,6 +1474,19 @@ class MCPStdioIntegrationTests(unittest.TestCase):
             self.assertEqual(lst_doc["count"], 1)
             self.assertEqual(lst_doc["tasks"][0]["task_id"], task_id)
             self.assertIs(lst_doc["has_more"], False)
+
+            # rsm_analyze_item_graph über stdio: read-only Graph-Analyse.
+            ana = results["analyze"]
+            self.assertFalse(ana.isError)
+            ana_doc = json.loads(ana.content[0].text)
+            self.assertEqual(ana_doc["kind"], "ITEM_GRAPH_ANALYSIS")
+            self.assertEqual(ana_doc["task_id"], task_id)
+            self.assertEqual(ana_doc["analysis"], "DEPENDENCIES")
+            self.assertEqual(
+                ana_doc["evaluated_at_sequence"],
+                env["executed_at_sequence"],
+            )
+            self.assertEqual(ana_doc["complete"], True)
 
             # Unabhängige Persistenzprüfung (neue Verbindung, gleicher File).
             store2 = SQLiteStore(str(db_path))

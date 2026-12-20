@@ -5,7 +5,8 @@ genau eine AgentGateway-Methode weiter und reicht das Ergebnis serialisiert
 zurück. `rsm_create_task` ist die einzige Gateway-Operation ohne
 ChangeRequest-Vertrag; alle anderen Tools bilden den bestehenden
 Context-/ChangeRequest-Pfad oder read-only Diagnoseoperationen ab
-(`rsm_verify_replay`, Phase 10). Keine Fachlogik, keine Storage-Zugriffe,
+(`rsm_verify_replay`, `rsm_list_tasks`, `rsm_analyze_item_graph`,
+Phase 10). Keine Fachlogik, keine Storage-Zugriffe,
 keine Zustandsänderungen.
 
 Sicherheitsgrenze: stdio ist der einzige implementierte Transport. Er
@@ -40,7 +41,7 @@ def build_server(
     *,
     limits: "ContextLimits | None" = None,
 ) -> Any:
-    """Erzeugt den MCP-Server mit genau sechs RSM-Tools.
+    """Erzeugt den MCP-Server mit genau sieben RSM-Tools.
 
     Args:
         manager: ReasoningStateManager für den AgentGateway.
@@ -70,7 +71,7 @@ def build_server(
         name="rsm-request-contract",
         title="RSM MCP Request Contract",
         description=(
-            "Complete request and response contract for the six RSM MCP "
+            "Complete request and response contract for the seven RSM MCP "
             "tools, including request schemas, JSON examples, idempotency, "
             "submit/execute semantics, and error codes."
         ),
@@ -238,6 +239,58 @@ def build_server(
         return gateway.list_tasks(request)
 
     @server.tool()
+    def rsm_analyze_item_graph(request: str) -> dict:
+        """Analyzes the item relationship graph of one task — read-only.
+
+        `request` is a JSON-serialized AnalyzeItemGraphRequest document —
+        a single JSON object with `schema_version` (must be 1), `task_id`,
+        `item_id`, `analysis` (`"DEPENDENCIES"` or `"IMPACT"`, exact
+        uppercase), and optional `max_depth` (int 0..1000, default 64)
+        and `max_nodes` (int 1..1000, default 500; counts the start item).
+        Duplicate keys, NaN/Infinity, and non-object roots are rejected.
+
+        The two modes are genuinely different traversals, not inverses:
+        DEPENDENCIES follows ACTIVE DEPENDS_ON/REQUIRES edges in
+        source-to-target direction (what this item depends on);
+        IMPACT follows them reversed plus ACTIVE RELATES_TO/CONTRADICTS
+        edges in both directions. Only ACTIVE relationships participate —
+        REVOKED edges are invisible (use `rsm_get_context` for the full
+        relationship state). Results are structural reachability only:
+        they are not a causal claim, not a truth or status assessment,
+        and not a recommendation.
+
+        The response reports `kind: "ITEM_GRAPH_ANALYSIS"`, the resolved
+        `analysis`, `evaluated_at_sequence` (the task watermark of the
+        same read snapshot the graph was analyzed from), `results` with
+        per-mode entry fields (`item_id` for DEPENDENCIES,
+        `affected_item_id` for IMPACT) carrying `distance` and one
+        canonical shortest `path_item_ids`/`path_relationship_ids`
+        witness path per reachable item, `result_count`, `complete`,
+        `incomplete_reasons` (canonically ordered subset of
+        `"max_depth"`/`"max_nodes"`, empty iff `complete`), the resolved
+        `limits`, `consistency: "single_read_snapshot"`,
+        `contract_versions`, a `trust` block, and `limitations`.
+        `complete=false` is not an error — `results` is then a subset
+        truncated by the reported bounds; narrow the scope and retry.
+        An empty `results` array with `complete=true` is a successful
+        "no reachable items" answer.
+
+        Read-only: a successful call never mutates tasks, items,
+        evidence, relationships, events or idempotency records, and
+        writes no events. The payload contains RSM projection
+        identifiers and paths only — no item content, evidence, or
+        agent-supplied text. This analysis is not an approval, not a
+        transition prerequisite, and not an execution; it does not
+        constitute approval or authorization.
+
+        The complete request and response contract is available as the
+        read-only MCP resource `rsm://docs/request-contract/v1`. Read it
+        before constructing unfamiliar requests. Reading the resource does
+        not constitute approval or authorization.
+        """
+        return gateway.analyze_item_graph(request)
+
+    @server.tool()
     def rsm_submit_change_request(request: str) -> dict:
         """Validates a proposed change request without executing it.
 
@@ -344,9 +397,10 @@ def main(argv: list[str] | None = None) -> int:
     """
     parser = argparse.ArgumentParser(
         prog="rsm-mcp",
-        description="RSM MCP-Server (stdio). Exponiert genau sechs Tools: "
+        description="RSM MCP-Server (stdio). Exponiert genau sieben Tools: "
         "rsm_create_task, rsm_get_context, rsm_verify_replay, "
-        "rsm_list_tasks, rsm_submit_change_request und "
+        "rsm_list_tasks, rsm_analyze_item_graph, "
+        "rsm_submit_change_request und "
         "rsm_execute_change_request.",
     )
     parser.add_argument(

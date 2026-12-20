@@ -29,11 +29,11 @@ from .errors import (
 from .models import (AnalysisResult, ContextEvent, ContextEvidence, ContextHistory, ContextItem,
                      ContextItemEvidence, ContextObject, ContextProvenance,
                      ContextRelationship, ContextSnapshot, ContextTask,
-                     ConflictReport, DependencyResult, HistoricalContextObject,
+                     ConflictReport, DependencyResult, GraphAnalysisResult, HistoricalContextObject,
                      ImpactResult, ItemStatus, ItemType, RelationshipType, ReplayRecord, ReplayResult,
                      Snapshot, TaskListPage, TransitionProposal)
 from .transitions import FINAL_REQUIRING_SUPPORT, validate_transition
-from .traversal import traverse
+from .traversal import traverse_detailed
 
 if TYPE_CHECKING:
     import sqlite3
@@ -251,9 +251,14 @@ def _validate_analysis_relationships(task_id: str, item_ids: set[str], relations
                 raise IntegrityViolation("invalid revoked_reason")
 
 
+def _run_analysis_detailed(item_id: str, relationships: Iterable[dict[str, Any]], analysis: str, *, max_depth: int | None, max_nodes: int | None) -> tuple[AnalysisResult, tuple[str, ...]]:
+    entries, complete, reasons = traverse_detailed(item_id, _analysis_adjacency(relationships, analysis), max_depth=max_depth, max_nodes=max_nodes)
+    return AnalysisResult(analysis, item_id, _analysis_results(entries, analysis), complete), reasons
+
+
 def _run_analysis(item_id: str, relationships: Iterable[dict[str, Any]], analysis: str, *, max_depth: int | None, max_nodes: int | None) -> AnalysisResult:
-    entries, complete = traverse(item_id, _analysis_adjacency(relationships, analysis), max_depth=max_depth, max_nodes=max_nodes)
-    return AnalysisResult(analysis, item_id, _analysis_results(entries, analysis), complete)
+    result, _reasons = _run_analysis_detailed(item_id, relationships, analysis, max_depth=max_depth, max_nodes=max_nodes)
+    return result
 
 
 class ReasoningStateManager:
@@ -474,26 +479,42 @@ class ReasoningStateManager:
             return sorted(candidates, key=lambda value: (value["affected_item_id"], value["relationship_id"]))
 
     def get_transitive_dependencies(self, *, task_id: str, item_id: str, max_depth: int | None = None, max_nodes: int | None = None) -> AnalysisResult:
-        return self._graph_analysis(task_id=task_id, item_id=item_id, max_depth=max_depth, max_nodes=max_nodes, analysis="dependencies")
+        return self._graph_analysis(task_id=task_id, item_id=item_id, max_depth=max_depth, max_nodes=max_nodes, analysis="dependencies").result
 
     def get_transitive_impact(self, *, task_id: str, item_id: str, max_depth: int | None = None, max_nodes: int | None = None) -> AnalysisResult:
-        return self._graph_analysis(task_id=task_id, item_id=item_id, max_depth=max_depth, max_nodes=max_nodes, analysis="impact")
+        return self._graph_analysis(task_id=task_id, item_id=item_id, max_depth=max_depth, max_nodes=max_nodes, analysis="impact").result
 
     def get_direct_dependencies(self, *, task_id: str, item_id: str) -> AnalysisResult:
         return self.get_transitive_dependencies(task_id=task_id, item_id=item_id, max_depth=1)
 
-    def _graph_analysis(self, *, task_id: str, item_id: str, max_depth: int | None, max_nodes: int | None, analysis: str) -> AnalysisResult:
+    def analyze_item_graph(self, *, task_id: str, item_id: str, analysis: str, max_depth: int | None = None, max_nodes: int | None = None) -> GraphAnalysisResult:
+        """Read-only Item-Graph-Analyse eines Tasks (Phase 10).
+
+        Führt ``analysis`` (``"dependencies"`` oder ``"impact"``) innerhalb
+        einer einzigen ``_read_transaction`` aus und liefert
+        ``GraphAnalysisResult``: das unveränderte ``AnalysisResult``, den
+        Task-Watermark ``evaluated_at_sequence`` und die kanonischen
+        ``incomplete_reasons`` — alle drei aus demselben Read-Snapshot.
+        Keine Events, keine Idempotenz-Records, keine Mutation.
+        """
+        if analysis not in ("dependencies", "impact"):
+            raise ValidationError("invalid analysis")
+        return self._graph_analysis(task_id=task_id, item_id=item_id, max_depth=max_depth, max_nodes=max_nodes, analysis=analysis)
+
+    def _graph_analysis(self, *, task_id: str, item_id: str, max_depth: int | None, max_nodes: int | None, analysis: str) -> GraphAnalysisResult:
         _validate_analysis_limits(max_depth, max_nodes)
         with self.store._read_transaction() as conn:
-            self._task(conn, task_id)
+            task = self._task(conn, task_id)
             item = conn.execute("SELECT task_id FROM items WHERE item_id = ?", (item_id,)).fetchone()
             if item is None or item["task_id"] != task_id:
                 raise ItemNotFound(item_id)
             rows = conn.execute("SELECT * FROM relationships WHERE task_id = ? ORDER BY relationship_id", (task_id,)).fetchall()
             item_ids = {row["item_id"] for row in conn.execute("SELECT item_id FROM items WHERE task_id = ?", (task_id,))}
+            evaluated_at_sequence = task["last_event_seq"]
         relationships = [self._relationship(row) for row in rows]
         _validate_analysis_relationships(task_id, item_ids, relationships)
-        return _run_analysis(item_id, relationships, analysis, max_depth=max_depth, max_nodes=max_nodes)
+        result, reasons = _run_analysis_detailed(item_id, relationships, analysis, max_depth=max_depth, max_nodes=max_nodes)
+        return GraphAnalysisResult(result, evaluated_at_sequence, reasons)
 
     def analyze_historical_context(self, *, context: HistoricalContextObject, item_id: str, analysis: str, max_depth: int | None = None, max_nodes: int | None = None):
         if not isinstance(context, HistoricalContextObject):
