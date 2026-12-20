@@ -21,6 +21,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import sqlite3
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -470,9 +472,20 @@ def main(argv: list[str] | None = None) -> int:
 
     from rsm.clock import SystemClock
     from rsm.core import ReasoningStateManager
+    from rsm.errors import StorageError
     from rsm.storage import SQLiteStore
 
-    with SQLiteStore(args.db) as store:
+    try:
+        store = SQLiteStore(args.db)
+    except (sqlite3.Error, StorageError) as exc:
+        print(
+            f"rsm-mcp: Datenbank konnte nicht geöffnet werden "
+            f"(--db {args.db!r}): {exc}",
+            file=sys.stderr,
+        )
+        return 2
+
+    with store:
         manager = ReasoningStateManager(store, SystemClock())
         server = build_server(manager)
         asyncio.run(server.run_stdio_async())

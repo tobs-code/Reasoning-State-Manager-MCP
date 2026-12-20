@@ -374,7 +374,11 @@ retrying the identical request replays the stored result instead of
 creating a second task. On
 `COMMIT_OUTCOME_UNKNOWN` (`executed: null`), retry with the same key — never
 a new one. Approval consistency (`APPROVED_CONSISTENT`) is structural
-consistency of handoff documents, not authentication or authorization.
+consistency of handoff documents, not authentication or authorization. No MCP
+tool produces `ActionProposal`/`Approval` documents: the optional `handoff`
+field can only be supplied with documents produced by an external policy /
+simulation flow or a trusted human process — an agent must not fabricate
+approval by assertion, and omitting `handoff` is always valid.
 
 Typical lifecycle: create a task with `rsm_create_task`, inspect it with
 `rsm_get_context`, optionally preflight a change with
@@ -402,7 +406,11 @@ repository root as the working directory, using an interpreter that has
   check that `command` resolves to the intended interpreter.
 - **Server exits immediately** — run the command manually from the repo
   root (`python -m rsm.mcp_server --db state.sqlite`); argparse and import
-  errors print to stderr.
+  errors print to stderr. An unusable `--db` path (missing parent directory,
+  a directory instead of a file, or a non-SQLite file) is reported as
+  `rsm-mcp: Datenbank konnte nicht geöffnet werden (--db '...'): <cause>`
+  on stderr with exit code 2 — no MCP session is started and no traceback
+  is printed. The server never creates missing parent directories.
 - **Connection drops or garbled responses** — MCP stdio uses stdout as the
   protocol channel. The RSM adapter itself prints nothing, but do not wrap
   the launch in scripts or shells that write logging to stdout.

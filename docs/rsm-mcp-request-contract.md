@@ -434,6 +434,21 @@ structural consistency check (`APPROVED_CONSISTENT` — **not** authorization).
   treat `handoff` as optional and only supply it when produced by the policy /
   simulation flow.
 
+**Availability boundary (normative):**
+
+- No MCP tool produces `ActionProposal` or `Approval` documents. The seven
+  tools expose validation and execution only; proposal generation and the
+  approval decision live outside this interface (policy/simulation flow, or
+  an external human/trusted process).
+- An external agent **must not** fabricate approval by assertion — supplying
+  self-authored `proposal`/`approval` objects is not an approval and does not
+  grant anything beyond the structural check.
+- `APPROVED_CONSISTENT` is structural consistency of the supplied documents.
+  It is **not** authentication, not authorization, and not a security
+  boundary; it cannot substitute for an external approval process.
+- Omitting `handoff` is always valid; the field exists solely for callers
+  that already hold documents produced by such an external process.
+
 ## 7. Submit vs. Execute
 
 - `rsm_submit_change_request` is **read-only**: it validates against a single
@@ -455,6 +470,39 @@ structural consistency check (`APPROVED_CONSISTENT` — **not** authorization).
   `CREATE_RELATIONSHIP`) have no version guard: a request built on stale
   context can still produce a real mutation at execute time. Re-fetch context
   before executing if freshness matters.
+
+### Response shapes and error diagnosis
+
+Submit and execute return **different** response documents — do not parse
+them interchangeably:
+
+- `rsm_submit_change_request` returns a **validation report**: `checks`
+  (top-level list of `{check, result, detail, error_code}` with `PASS` /
+  `FAIL` / `NOT_VERIFIABLE` / `NOT_APPLICABLE`), `valid`,
+  `context_freshness`, `execution_envelope`, `handoff_result`. There is no
+  `executed`/`replayed`/`result` payload.
+- `rsm_execute_change_request` (and `rsm_create_task`) return an **execution
+  envelope**: `executed`, `replayed`, `result`, `evaluated_at_sequence`,
+  `executed_at_sequence`, `request_hash`, `operation`, `task_id`,
+  `idempotency_key`, `validation`, `error`.
+- `executed` and `replayed` are independent properties: `executed=true` means
+  this call committed the mutation; `replayed=true` (with `executed=false`)
+  means the response is the **stored original response** replayed from the
+  idempotency record — `result` describes the entity as stored at the
+  original commit, not necessarily the live state (see §8).
+- Request-level problems (malformed JSON, schema/type/enum violations,
+  unknown fields, `STALE_CONTEXT`, `IDEMPOTENCY_CONFLICT`,
+  `COMMIT_OUTCOME_UNKNOWN`, …) appear as `error` documents. Semantic gate
+  rejections at execute time appear as `error.code = "VALIDATION_FAILED"`
+  whose `details.check` names the failed gateway check and
+  `details.error_code` carries the specific domain code (`ITEM_NOT_FOUND`,
+  `VERSION_CONFLICT`, `INVALID_TRANSITION`, `DUPLICATE_RELATION`, …). On
+  submit, the same semantic failures surface as per-check `FAIL` entries
+  with the specific `error_code` and `valid=false` instead.
+- `COMMIT_OUTCOME_UNKNOWN` (`executed=null`) means the commit outcome could
+  not be determined — it is **not** a confirmed failure. Retry with the
+  **same** idempotency key and the same normalized request, never a new
+  key (§8).
 
 ## 8. Idempotency
 

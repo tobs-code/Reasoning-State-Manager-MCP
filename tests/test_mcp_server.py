@@ -1578,5 +1578,45 @@ class MCPDependencyTests(unittest.TestCase):
         self.assertIn("rsm_get_context", proc.stdout)
 
 
+class MCPServerStartFailureTests(unittest.TestCase):
+    """Serverstart mit unbrauchbarem --db-Pfad: kontrollierter Abbruch
+    mit klarer Fehlermeldung, ohne Traceback und ohne MCP-Server."""
+
+    REPO_ROOT = Path(__file__).resolve().parent.parent
+
+    def _run_server(self, db_arg: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, "-m", "rsm.mcp_server", "--db", db_arg],
+            cwd=self.REPO_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    def _assert_clean_start_failure(self, proc: subprocess.CompletedProcess) -> None:
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertIn("rsm-mcp", proc.stderr)
+        self.assertIn("--db", proc.stderr)
+
+    def test_missing_parent_directory_fails_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "does-not-exist" / "state.db"
+            proc = self._run_server(str(bad))
+            self._assert_clean_start_failure(proc)
+
+    def test_directory_as_db_path_fails_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = self._run_server(tmp)
+            self._assert_clean_start_failure(proc)
+
+    def test_non_sqlite_file_fails_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "not-a-db.txt"
+            bad.write_text("this is not a sqlite database", encoding="utf-8")
+            proc = self._run_server(str(bad))
+            self._assert_clean_start_failure(proc)
+
+
 if __name__ == "__main__":
     unittest.main()
