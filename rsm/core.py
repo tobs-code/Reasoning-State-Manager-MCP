@@ -4,6 +4,7 @@ import hashlib
 import json
 import uuid
 from collections.abc import Iterable, Mapping
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from . import conflicts
@@ -37,6 +38,37 @@ from .traversal import traverse
 if TYPE_CHECKING:
     import sqlite3
     from .storage import SQLiteStore
+
+
+_EVENT_CONTRACTS = MappingProxyType({
+    "TASK_CREATED": ("TASK", "task"),
+    "ITEM_CREATED": ("ITEM", "item"),
+    "EVIDENCE_CREATED": ("EVIDENCE", "evidence"),
+    "ITEM_EVIDENCE_LINKED": ("ITEM_EVIDENCE", "item_evidence"),
+    "ITEM_TRANSITIONED": ("ITEM", "item"),
+    "RELATIONSHIP_CREATED": ("RELATIONSHIP", "relationship"),
+    "RELATIONSHIP_CHANGED": ("RELATIONSHIP", "relationship"),
+    "RELATIONSHIP_REVOKED": ("RELATIONSHIP", "relationship"),
+})
+_TASK_PAYLOAD_FIELDS = frozenset({"task_id", "title", "status", "created_at", "updated_at", "last_event_seq"})
+_ITEM_PAYLOAD_FIELDS = frozenset({"item_id", "task_id", "item_type", "status", "content", "content_revision", "metadata", "created_at", "updated_at", "version"})
+_EVIDENCE_PAYLOAD_FIELDS = frozenset({"evidence_id", "task_id", "kind", "locator", "content", "content_hash", "provenance", "metadata", "created_at"})
+_LINK_REQUIRED_FIELDS = frozenset({"item_id", "item_task_id", "evidence_id", "evidence_task_id", "relation", "created_at"})
+_EVENT_REQUIRED_FIELDS = frozenset({"task_id", "aggregate_id", "aggregate_type", "event_type", "previous_status", "new_status", "previous_version", "new_version", "reason", "evidence_refs", "created_at"})
+_RELATIONSHIP_EVENT_REQUIRED_FIELDS = _EVENT_REQUIRED_FIELDS | {"actor"}
+_EVENT_STRING_FIELDS = ("task_id", "aggregate_id", "aggregate_type", "event_type", "reason", "created_at")
+_EVENT_HEADER_FIELDS = ("aggregate_id", "aggregate_type", "event_type", "previous_status", "new_status", "previous_version", "new_version", "reason", "created_at")
+_ITEM_TYPE_VALUES = frozenset(item_type.value for item_type in ItemType)
+_ITEM_STATUS_VALUES = frozenset(item_status.value for item_status in ItemStatus)
+_RELATIONSHIP_PAYLOAD_FIELDS = frozenset({"relationship_id", "task_id", "source_item_id", "source_item_task_id", "target_item_id", "target_item_task_id", "relation_type", "status", "relationship_version", "created_at", "updated_at", "created_by", "revoked_at", "revoked_reason"})
+_RELATIONSHIP_PAYLOAD_STRING_FIELDS = ("relationship_id", "task_id", "source_item_id", "source_item_task_id", "target_item_id", "target_item_task_id", "relation_type", "status", "created_at", "updated_at", "created_by")
+_RELATIONSHIP_TYPE_VALUES = frozenset(rel_type.value for rel_type in RelationshipType)
+_RELATIONSHIP_STATUS_VALUES = frozenset({"ACTIVE", "REVOKED"})
+_RELATIONSHIP_IMMUTABLE_FIELDS = ("relationship_id", "task_id", "source_item_id", "source_item_task_id", "target_item_id", "target_item_task_id", "created_at", "created_by")
+_SYMMETRIC_RELATION_TYPES = frozenset({"RELATES_TO", "CONTRADICTS"})
+_ITEM_LIFECYCLE_EVENT_TYPES = frozenset({"ITEM_CREATED", "ITEM_TRANSITIONED"})
+_CREATED_EVENT_TYPES = frozenset({"ITEM_CREATED", "EVIDENCE_CREATED", "ITEM_EVIDENCE_LINKED"})
+_LINK_RELATION_VALUES = frozenset({"SUPPORTS", "CONTRADICTS", "CONTEXT"})
 
 
 def _loads(value: str) -> Any:
@@ -1078,17 +1110,7 @@ class ReasoningStateManager:
         if payload.get("schema_version") != 1:
             raise IntegrityViolation("unsupported event payload schema")
         event_type = row["event_type"]
-        contracts = {
-            "TASK_CREATED": ("TASK", "task"),
-            "ITEM_CREATED": ("ITEM", "item"),
-            "EVIDENCE_CREATED": ("EVIDENCE", "evidence"),
-            "ITEM_EVIDENCE_LINKED": ("ITEM_EVIDENCE", "item_evidence"),
-            "ITEM_TRANSITIONED": ("ITEM", "item"),
-            "RELATIONSHIP_CREATED": ("RELATIONSHIP", "relationship"),
-            "RELATIONSHIP_CHANGED": ("RELATIONSHIP", "relationship"),
-            "RELATIONSHIP_REVOKED": ("RELATIONSHIP", "relationship"),
-        }
-        contract = contracts.get(event_type)
+        contract = _EVENT_CONTRACTS.get(event_type)
         if contract is None:
             raise IntegrityViolation(f"unknown event type: {event_type}")
         aggregate_type, entity_key = contract
@@ -1097,18 +1119,20 @@ class ReasoningStateManager:
         event_meta = payload.get("event")
         if not isinstance(entity, dict) or not isinstance(task, dict) or not isinstance(event_meta, dict):
             raise IntegrityViolation("event payload is incomplete")
-        required_event_fields = {"task_id", "aggregate_id", "aggregate_type", "event_type", "previous_status", "new_status", "previous_version", "new_version", "reason", "evidence_refs", "created_at"}
-        if event_type.startswith("RELATIONSHIP_"):
-            required_event_fields.add("actor")
+        required_event_fields = (
+            _RELATIONSHIP_EVENT_REQUIRED_FIELDS
+            if event_type.startswith("RELATIONSHIP_")
+            else _EVENT_REQUIRED_FIELDS
+        )
         if not required_event_fields.issubset(event_meta):
             raise IntegrityViolation("event metadata is incomplete")
         if not isinstance(task.get("task_id"), str) or type(task.get("last_event_seq")) is not int:
             raise IntegrityViolation("task payload has invalid types")
-        if set(task) != {"task_id", "title", "status", "created_at", "updated_at", "last_event_seq"}:
+        if set(task) != _TASK_PAYLOAD_FIELDS:
             raise IntegrityViolation("task payload fields are invalid")
         if any(type(task[field]) is not str or not task[field].strip() for field in ("task_id", "title", "created_at", "updated_at")) or task["status"] != "ACTIVE" or task["last_event_seq"] < 1:
             raise IntegrityViolation("task payload values are invalid")
-        string_event_fields = ("task_id", "aggregate_id", "aggregate_type", "event_type", "reason", "created_at")
+        string_event_fields = _EVENT_STRING_FIELDS
         if any(not isinstance(event_meta[field], str) for field in string_event_fields):
             raise IntegrityViolation("event metadata has invalid string types")
         if event_type.startswith("RELATIONSHIP_"):
@@ -1130,27 +1154,26 @@ class ReasoningStateManager:
             raise IntegrityViolation("event payload entity belongs to another task")
         if event_type == "ITEM_EVIDENCE_LINKED" and entity.get("evidence_task_id") != task_id:
             raise IntegrityViolation("linked evidence belongs to another task")
-        if event_type in {"ITEM_CREATED", "ITEM_TRANSITIONED"}:
-            if set(entity) != {"item_id", "task_id", "item_type", "status", "content", "content_revision", "metadata", "created_at", "updated_at", "version"}:
+        if event_type in _ITEM_LIFECYCLE_EVENT_TYPES:
+            if set(entity) != _ITEM_PAYLOAD_FIELDS:
                 raise IntegrityViolation("item payload fields are invalid")
-            if (type(entity["item_id"]) is not str or not entity["item_id"] or type(entity["item_type"]) is not str or entity["item_type"] not in {value.value for value in ItemType} or type(entity["status"]) is not str or entity["status"] not in {value.value for value in ItemStatus} or type(entity["content"]) is not str or type(entity["content_revision"]) is not int or entity["content_revision"] < 1 or type(entity["metadata"]) is not dict or type(entity["created_at"]) is not str or type(entity["updated_at"]) is not str or type(entity["version"]) is not int or entity["version"] < 1):
+            if (type(entity["item_id"]) is not str or not entity["item_id"] or type(entity["item_type"]) is not str or entity["item_type"] not in _ITEM_TYPE_VALUES or type(entity["status"]) is not str or entity["status"] not in _ITEM_STATUS_VALUES or type(entity["content"]) is not str or type(entity["content_revision"]) is not int or entity["content_revision"] < 1 or type(entity["metadata"]) is not dict or type(entity["created_at"]) is not str or type(entity["updated_at"]) is not str or type(entity["version"]) is not int or entity["version"] < 1):
                 raise IntegrityViolation("item payload values are invalid")
         elif event_type == "EVIDENCE_CREATED":
-            if set(entity) != {"evidence_id", "task_id", "kind", "locator", "content", "content_hash", "provenance", "metadata", "created_at"}:
+            if set(entity) != _EVIDENCE_PAYLOAD_FIELDS:
                 raise IntegrityViolation("evidence payload fields are invalid")
             if (type(entity["evidence_id"]) is not str or not entity["evidence_id"] or type(entity["kind"]) is not str or not entity["kind"] or (entity["locator"] is not None and type(entity["locator"]) is not str) or type(entity["content"]) is not str or type(entity["content_hash"]) is not str or not entity["content_hash"] or type(entity["provenance"]) is not dict or type(entity["metadata"]) is not dict or type(entity["created_at"]) is not str):
                 raise IntegrityViolation("evidence payload values are invalid")
         if event_type == "ITEM_EVIDENCE_LINKED":
-            required_link_fields = {"item_id", "item_task_id", "evidence_id", "evidence_task_id", "relation", "created_at"}
-            if not required_link_fields.issubset(entity):
+            if not _LINK_REQUIRED_FIELDS.issubset(entity):
                 raise IntegrityViolation("item-evidence payload is incomplete")
-            if any(not isinstance(entity[field], str) or not entity[field] for field in required_link_fields):
+            if any(not isinstance(entity[field], str) or not entity[field] for field in _LINK_REQUIRED_FIELDS):
                 raise IntegrityViolation("item-evidence payload has invalid field types")
-            if entity["relation"] not in {"SUPPORTS", "CONTRADICTS", "CONTEXT"}:
+            if entity["relation"] not in _LINK_RELATION_VALUES:
                 raise IntegrityViolation("item-evidence payload has invalid relation")
         if event_meta.get("task_id") != row["task_id"]:
             raise IntegrityViolation("event header task_id disagrees with payload")
-        header_fields = ("aggregate_id", "aggregate_type", "event_type", "previous_status", "new_status", "previous_version", "new_version", "reason", "created_at")
+        header_fields = _EVENT_HEADER_FIELDS
         for field in header_fields:
             if event_meta.get(field) != row[field]:
                 raise IntegrityViolation(f"event header field disagrees with payload: {field}")
@@ -1190,7 +1213,7 @@ class ReasoningStateManager:
                 raise IntegrityViolation("invalid TASK_CREATED header")
             if task.get("created_at") != row["created_at"]:
                 raise IntegrityViolation("TASK_CREATED timestamp disagrees with payload")
-        elif event_type in {"ITEM_CREATED", "EVIDENCE_CREATED", "ITEM_EVIDENCE_LINKED"}:
+        elif event_type in _CREATED_EVENT_TYPES:
             if any(row[field] is not None for field in ("previous_status", "new_status", "previous_version", "new_version")):
                 raise IntegrityViolation(f"invalid {event_type} status/version header")
             entity_created_at = entity.get("created_at")
@@ -1272,19 +1295,19 @@ class ReasoningStateManager:
 
     @staticmethod
     def _relationship_identity(value: dict[str, Any]) -> tuple[str, str, str, str]:
-        if value["relation_type"] in {"RELATES_TO", "CONTRADICTS"} and value["source_item_id"] >= value["target_item_id"]:
+        if value["relation_type"] in _SYMMETRIC_RELATION_TYPES and value["source_item_id"] >= value["target_item_id"]:
             raise IntegrityViolation("symmetric relationship endpoints are not canonical")
         return value["task_id"], value["source_item_id"], value["target_item_id"], value["relation_type"]
 
     def _validate_relationship_payload(self, relationship: dict[str, Any], task_id: str) -> None:
-        required = {"relationship_id", "task_id", "source_item_id", "source_item_task_id", "target_item_id", "target_item_task_id", "relation_type", "status", "relationship_version", "created_at", "updated_at", "created_by", "revoked_at", "revoked_reason"}
+        required = _RELATIONSHIP_PAYLOAD_FIELDS
         if set(relationship) != required:
             raise IntegrityViolation("relationship payload fields are invalid")
         if relationship["task_id"] != task_id or relationship["source_item_task_id"] != task_id or relationship["target_item_task_id"] != task_id:
             raise IntegrityViolation("relationship payload task is invalid")
-        if any(type(relationship[field]) is not str or not relationship[field] for field in ("relationship_id", "task_id", "source_item_id", "source_item_task_id", "target_item_id", "target_item_task_id", "relation_type", "status", "created_at", "updated_at", "created_by")):
+        if any(type(relationship[field]) is not str or not relationship[field] for field in _RELATIONSHIP_PAYLOAD_STRING_FIELDS):
             raise IntegrityViolation("relationship payload string fields are invalid")
-        if relationship["relation_type"] not in {value.value for value in RelationshipType} or relationship["status"] not in {"ACTIVE", "REVOKED"} or type(relationship["relationship_version"]) is not int or relationship["relationship_version"] < 1:
+        if relationship["relation_type"] not in _RELATIONSHIP_TYPE_VALUES or relationship["status"] not in _RELATIONSHIP_STATUS_VALUES or type(relationship["relationship_version"]) is not int or relationship["relationship_version"] < 1:
             raise IntegrityViolation("relationship payload enum or version is invalid")
         if relationship["source_item_id"] == relationship["target_item_id"]:
             raise IntegrityViolation("relationship cannot reference the same item twice")
@@ -1336,8 +1359,7 @@ class ReasoningStateManager:
 
     @staticmethod
     def _assert_relationship_immutable_fields(previous: dict[str, Any], current: dict[str, Any]) -> None:
-        fields = ("relationship_id", "task_id", "source_item_id", "source_item_task_id", "target_item_id", "target_item_task_id", "created_at", "created_by")
-        if any(current[field] != previous[field] for field in fields):
+        if any(current[field] != previous[field] for field in _RELATIONSHIP_IMMUTABLE_FIELDS):
             raise IntegrityViolation("relationship immutable fields changed")
 
     def _idempotent(self, conn: sqlite3.Connection, operation: str, key: str, request: Any) -> dict[str, Any] | None:
