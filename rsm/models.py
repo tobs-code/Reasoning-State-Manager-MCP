@@ -277,6 +277,16 @@ class PolicyCondition:
 
 
 @dataclass(frozen=True)
+class ActionTemplate:
+    """Deklarative Aktionsbeschreibung an einer Policy-Regel (Phase 7.2)."""
+
+    operation: Literal["TRANSITION_ITEM"]
+    item_id: str
+    requires_evidence: bool = False
+    requires_reason: bool = True
+
+
+@dataclass(frozen=True)
 class PolicyRule:
     rule_id: str
     rule_version: int
@@ -284,6 +294,7 @@ class PolicyRule:
     conditions: tuple[PolicyCondition, ...]
     outcome: str
     priority: int | None = None
+    action_template: ActionTemplate | None = None
 
 
 @dataclass(frozen=True)
@@ -417,6 +428,42 @@ class SkippedPolicy:
 
 
 @dataclass(frozen=True)
+class SupportingRule:
+    """Provenienz einer Regel, die ein Proposal mit trägt (Phase 7.2)."""
+
+    policy_id: str
+    policy_version: int
+    rule_id: str
+    rule_version: int
+    outcome: str
+    priority: int | None
+
+
+@dataclass(frozen=True)
+class ActionProposal:
+    """Beschreibender Aktionsvorschlag aus der Policy-Evaluation (Phase 7.2)."""
+
+    proposal_id: str
+    proposal_fingerprint: str
+    task_id: str
+    snapshot_source: str
+    snapshot_sequence: int
+    supporting_rules: tuple[SupportingRule, ...]
+    operation: str
+    item_id: str
+    target_status: str
+    expected_version: int
+    requires_evidence: bool
+    requires_reason: bool
+    preconditions: tuple[str, ...]
+    limitations: tuple[str, ...]
+    explanation: str
+    proposal_basis: Literal["CURRENT_SNAPSHOT", "HISTORICAL_CONTEXT"]
+    proposal_text_version: int
+    approval_status: Literal["PENDING"] = "PENDING"
+
+
+@dataclass(frozen=True)
 class DecisionReport:
     report_id: str
     task_id: str
@@ -432,4 +479,121 @@ class DecisionReport:
     conflicting: tuple[ConflictingRecord, ...]
     skipped_policies: tuple[SkippedPolicy, ...]
     limitations: tuple[str, ...]
+    proposals: tuple[ActionProposal, ...] = ()
+
+
+# ---------------------------------------------------------------------------
+# Phase 7.3 — Simulation / Dry-Run (Master Rev 1.22, §11)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SimulatedChange:
+    """Eine hypothetische Zustandsänderung für die Simulation (Master §11.1)."""
+
+    sequence: int
+    operation: Literal["TRANSITION_ITEM"]
+    item_id: str
+    target_status: str
+    reason: str
+    evidence_refs: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class NotVerifiedRecord:
+    """Einschränkungsbefund: eine reale Core-Voraussetzung kann durch die
+    Simulation nicht garantiert werden (Master §11.3, SIMULATION_CHECKS_KATALOG)."""
+
+    check: str
+    detail: str
+
+
+@dataclass(frozen=True)
+class ProposalSimulationRecord:
+    """Proposal-Provenienz und Zusatzbefunde eines simulierten Changes
+    (Master §11.5/§11.7 — nur für ``simulate_proposals``)."""
+
+    proposal_id: str
+    proposal_fingerprint: str
+    proposal_basis: str
+    proposal_snapshot_sequence: int
+    expected_version_check: Literal["MATCH", "MISMATCH"]
+    requirements_check: Literal["MET", "VIOLATION"]
+
+
+@dataclass(frozen=True)
+class SimulatedChangeResult:
+    """Ergebnis einer einzelnen simulierten Änderung (Master §11.5)."""
+
+    sequence: int
+    operation: str
+    item_id: str
+    target_status: str
+    reason: str
+    evidence_refs: tuple[str, ...]
+    matrix_result: Literal["MATRIX_VALID", "MATRIX_INVALID"]
+    precondition_result: Literal["PRECONDITIONS_MET", "PRECONDITION_VIOLATION", "NOT_VERIFIABLE"]
+    matrix_detail: str
+    precondition_detail: str
+    state_advanced: bool
+    not_verified: tuple[NotVerifiedRecord, ...]
+    proposal: ProposalSimulationRecord | None = None
+
+
+@dataclass(frozen=True)
+class HypotheticalAnalysisReport:
+    """Wrapper für eine hypothetische Analyse im SimulationReport
+    (Master Rev 1.25 §11.8, Phase 7.5-T2)."""
+
+    analysis_kind: Literal["conflict_detection"]
+    conflict_report: ConflictReport
+    hypothetical: Literal[True]
+    analysis_id: str
+
+
+@dataclass(frozen=True)
+class SimulationReport:
+    """Einziger Report-Typ für ``simulate_changes`` und ``simulate_proposals``
+    (Master §11.5)."""
+
+    simulation_id: str
+    task_id: str
+    snapshot_source: str
+    snapshot_sequence: int
+    simulation_checks_version: int
+    results: tuple[SimulatedChangeResult, ...]
+    post_evaluation: DecisionReport | None
+    limitations: tuple[str, ...]
+    hypothetical_analysis: HypotheticalAnalysisReport | None = None
+
+
+@dataclass(frozen=True)
+class SimulatedProposal:
+    """Proposal plus konkrete Ausführungsparameter für die Proposal-Facade
+    (Master §11.7)."""
+
+    proposal: ActionProposal
+    reason: str
+    evidence_refs: tuple[str, ...] = ()
+
+
+# ---------------------------------------------------------------------------
+# Phase 7.4 — Approval & Execution Handoff (Master Rev 1.24, §12)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Approval:
+    """Explizite Freigabe eines ActionProposal durch den Aufrufer
+    (Master §12.1). Caller-held Datenobjekt — keine Persistenz, kein
+    Lifecycle, kein Autorisierungstoken."""
+
+    approval_id: str
+    proposal_id: str
+    proposal_fingerprint: str
+    task_id: str
+    snapshot_sequence: int
+    approved_by: str
+    approved_at: str
+    scope: Literal["SINGLE_PROPOSAL"]
 

@@ -2,11 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import json
-import sqlite3
 import uuid
 from copy import deepcopy
 from collections.abc import Iterable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from . import conflicts
 from .canonical import canonical_json as _json, request_hash as _request_hash
@@ -33,9 +32,12 @@ from .models import (AnalysisResult, ContextEvent, ContextEvidence, ContextHisto
                      ConflictReport, DependencyResult, HistoricalContextObject,
                      ImpactResult, ItemStatus, ItemType, RelationshipType, ReplayResult,
                      Snapshot, TransitionProposal)
-from .storage import SQLiteStore
 from .transitions import FINAL_REQUIRING_SUPPORT, validate_transition
 from .traversal import traverse
+
+if TYPE_CHECKING:
+    import sqlite3
+    from .storage import SQLiteStore
 
 
 def _loads(value: str) -> Any:
@@ -249,6 +251,8 @@ class ReasoningStateManager:
             task = self._task(conn, item["task_id"])
             now = iso_now(self.clock)
             seq, task_projection = self._advance_task(conn, task, now)
+            import sqlite3
+
             try:
                 conn.execute("INSERT INTO item_evidence VALUES (?, ?, ?, ?, ?, ?, ?)", (item_id, item["task_id"], evidence_id, evidence["task_id"], relation, now, created_by))
             except sqlite3.IntegrityError as exc:

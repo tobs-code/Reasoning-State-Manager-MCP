@@ -2,9 +2,19 @@
 
 from .clock import Clock, SystemClock
 from .core import ReasoningStateManager
-from .errors import PolicyEvaluationError, RSMError, RuleEvaluationError
+from .approval import validate_approved_proposal
+from .errors import (
+    PolicyEvaluationError,
+    RSMError,
+    RuleEvaluationError,
+    SimulationError,
+    StaleApprovalError,
+)
 from .models import (
+    ActionProposal,
+    ActionTemplate,
     AnalysisBinding,
+    Approval,
     AnalysisResult,
     AmbiguityRecord,
     ConditionStateRecord,
@@ -26,24 +36,41 @@ from .models import (
     DecisionReport,
     DependencyResult,
     HistoricalContextObject,
+    HypotheticalAnalysisReport,
     ImpactResult,
     MatchedRuleRef,
+    NotVerifiedRecord,
     OutcomeRecord,
     Policy,
     PolicyAnalysisInput,
     PolicyCondition,
     PolicyOutcomeRecord,
     PolicyRule,
+    ProposalSimulationRecord,
     RuleEvaluation,
     RuleFinding,
+    SimulatedChange,
+    SimulatedChangeResult,
+    SimulatedProposal,
+    SimulationReport,
     SkippedPolicy,
+    SupportingRule,
     UnevaluableRecord,
 )
 from .policy import evaluate_policy
+from .simulation import (
+    SIMULATION_CHECKS_KATALOG,
+    SIMULATION_CHECKS_VERSION,
+    simulate_changes,
+    simulate_proposals,
+)
 from .storage import SQLiteStore
 
 __all__ = [
+    "ActionProposal",
+    "ActionTemplate",
     "AnalysisBinding",
+    "Approval",
     "AnalysisResult",
     "AmbiguityRecord",
     "Clock",
@@ -66,8 +93,10 @@ __all__ = [
     "DecisionReport",
     "DependencyResult",
     "HistoricalContextObject",
+    "HypotheticalAnalysisReport",
     "ImpactResult",
     "MatchedRuleRef",
+    "NotVerifiedRecord",
     "OutcomeRecord",
     "Policy",
     "PolicyAnalysisInput",
@@ -75,14 +104,27 @@ __all__ = [
     "PolicyEvaluationError",
     "PolicyOutcomeRecord",
     "PolicyRule",
+    "ProposalSimulationRecord",
     "ReasoningStateManager",
     "RSMError",
     "RuleEvaluation",
     "RuleEvaluationError",
     "RuleFinding",
+    "SIMULATION_CHECKS_KATALOG",
+    "SIMULATION_CHECKS_VERSION",
+    "SimulatedChange",
+    "SimulatedChangeResult",
+    "SimulatedProposal",
+    "SimulationError",
+    "SimulationReport",
     "SkippedPolicy",
     "SQLiteStore",
+    "StaleApprovalError",
+    "SupportingRule",
     "SystemClock",
     "UnevaluableRecord",
     "evaluate_policy",
+    "simulate_changes",
+    "simulate_proposals",
+    "validate_approved_proposal",
 ]

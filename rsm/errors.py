@@ -101,3 +101,35 @@ class PolicyEvaluationError(RSMError):
         self.policy_version = policy_version
         self.rule_id = rule_id
         self.rule_version = rule_version
+
+
+class SimulationError(RSMError):
+    """Unerwarteter interner Fehler innerhalb der Simulationsverarbeitung
+    (Phase 7.3, Master §13.1).
+
+    Ausschließlich für Fehler in der Simulationslogik selbst reserviert —
+    niemals für reguläre negative Simulationsergebnisse (die sind
+    Report-Daten), niemals für ``ValidationError`` (Eingabevertrag) oder
+    ``IntegrityViolation`` (Datenintegrität). Trägt optional den
+    Change-Kontext; beide Felder sind ``None``, wenn der Fehler keinem
+    einzelnen Change zuordenbar ist. Die Ursache bleibt über
+    ``raise ... from exc`` erhalten.
+    """
+
+    def __init__(self, sequence: int | None, item_id: str | None) -> None:
+        super().__init__(
+            f"simulation failed internally (sequence={sequence}, item_id={item_id})"
+        )
+        self.sequence = sequence
+        self.item_id = item_id
+
+
+class StaleApprovalError(RSMError):
+    """Approval-Snapshot-Wasserstand veraltet (Phase 7.4, Master §12.2
+    Check 10, §13.1, D15).
+
+    Ausschließlich für ``approval.snapshot_sequence !=
+    task["last_event_seq"]`` des übergebenen Snapshots. Kein
+    ``ValidationError``-Workaround, kein stiller Retry, keine
+    Auto-Aktualisierung.
+    """

@@ -1,8 +1,8 @@
-"""Phase 7.1 — deterministische Policy Evaluation (Spezifikation Revision 1.17).
+"""Phase 7.1/7.2 — deterministische Policy Evaluation und Action Proposals.
 
 Reine Auswertungskomponente: kein Storage-/SQLite-Zugriff, keine Transaktionen,
-keine Schreiboperationen, keine Snapshot-Beschaffung und keine Proposal-,
-Simulations- oder Approval-Logik (Teilphasen 7.2–7.5).
+keine Schreiboperationen, keine Snapshot-Beschaffung und keine Simulations- oder
+Approval-Logik (Teilphasen 7.3–7.5).
 """
 
 from __future__ import annotations
@@ -26,6 +26,8 @@ from .errors import (
     ValidationError,
 )
 from .models import (
+    ActionProposal,
+    ActionTemplate,
     AnalysisBinding,
     AnalysisResult,
     AmbiguityRecord,
@@ -54,11 +56,22 @@ from .models import (
     RuleEvaluation,
     SkippedPolicy,
     Snapshot,
+    SupportingRule,
     UnevaluableRecord,
 )
 
 
 POLICY_PREDICATES_VERSION = 1
+PROPOSAL_TEXT_VERSION = 2
+
+# Outcome → target_status (Phase 7.2 §5, einzige Autorität; NO_ACTION ohne Mapping)
+_ACTION_OUTCOME_TARGET = {
+    "REVIEW_SUGGESTED": "UNDER_REVIEW",
+    "CONFIRM_SUGGESTED": "CONFIRMED",
+    "REJECT_SUGGESTED": "REJECTED",
+    "INVALIDATE_SUGGESTED": "INVALIDATED",
+    "RESOLVE_SUGGESTED": "RESOLVED",
+}
 
 _CONDITION_STATES = ("SATISFIED", "NOT_SATISFIED", "NOT_EVALUABLE", "CONFLICTING")
 _OUTCOMES = {
@@ -128,10 +141,18 @@ _PREDICATES: dict[str, tuple[str, frozenset[str], frozenset[str]]] = {
     ),
 }
 
-_LIMITATIONS_71 = (
-    "keine automatische Konfliktauflösung",
-    "keine aktionsvorschlagende Komponente in 7.1",
-)
+# DecisionReport.limitations (Phase 7.2 §6.4, Reihenfolge fixiert)
+_LIMITATION_REPORT_BASE = "keine automatische Konfliktauflösung"
+_LIMITATION_REPORT_PROPOSALS = "vorschläge sind nicht freigegeben"
+
+# ActionProposal.limitations-Beiträge (Phase 7.2 §8.3)
+_LIM_NO_CONFLICT_REPORT = "kein conflict_report übergeben"
+_LIM_NO_BINDINGS = "keine analyse-bindings übergeben"
+_LIM_NOT_EVALUABLE = "nicht alle regelbedingungen waren auswertbar"
+_LIM_CONFLICTING = "konfliktbehaftete regelbedingungen vorhanden"
+_LIM_HISTORICAL = "historischer kontext — nicht ausführbar"
+_LIM_TRANSITION_UNCHECKED = "statusübergang nicht geprüft"
+_LIM_PROPOSAL_INERT = "vorschlag ist nicht freigegeben und nicht ausgeführt"
 _DETAIL_EMPTY = ""
 _DETAIL_NOT_EVALUABLE = "rule_result=NOT_EVALUABLE"
 _DETAIL_CONFLICTING = "rule_result=CONFLICTING"
@@ -301,6 +322,32 @@ def _normalize_condition(condition: Any) -> PolicyCondition:
     )
 
 
+def _normalize_template(template: Any) -> ActionTemplate | None:
+    """Stufe-1-Strukturprüfung des ActionTemplate (Phase 7.2 §4.1).
+
+    Nur Struktur — die Existenz des Ziel-Items wird in Stufe 2 geprüft.
+    """
+    if template is None:
+        return None
+    if type(template) is not ActionTemplate:
+        raise ValidationError("action_template must be an ActionTemplate or None")
+    if type(template.operation) is not str or template.operation != "TRANSITION_ITEM":
+        raise ValidationError("invalid action_template operation")
+    if not _is_nonempty_str(template.item_id):
+        raise ValidationError("invalid action_template item_id")
+    if (
+        type(template.requires_evidence) is not bool
+        or type(template.requires_reason) is not bool
+    ):
+        raise ValidationError("invalid action_template requires flags")
+    return ActionTemplate(
+        operation=template.operation,
+        item_id=template.item_id,
+        requires_evidence=template.requires_evidence,
+        requires_reason=template.requires_reason,
+    )
+
+
 def _normalize_rule(rule: Any) -> PolicyRule:
     if type(rule) is not PolicyRule:
         raise ValidationError("policy rules must contain PolicyRule objects")
@@ -321,6 +368,7 @@ def _normalize_rule(rule: Any) -> PolicyRule:
         raise ValidationError("invalid rule outcome")
     if rule.priority is not None and (type(rule.priority) is not int or rule.priority < 1):
         raise ValidationError("invalid rule priority")
+    action_template = _normalize_template(rule.action_template)
     return PolicyRule(
         rule_id=rule.rule_id,
         rule_version=rule.rule_version,
@@ -328,6 +376,7 @@ def _normalize_rule(rule: Any) -> PolicyRule:
         conditions=conditions,
         outcome=rule.outcome,
         priority=rule.priority,
+        action_template=action_template,
     )
 
 
@@ -494,6 +543,40 @@ def _build_technical_view(canonical: _CanonicalSnapshot) -> _TechnicalView:
             rel["relationship_id"]: rel["relationship_version"] for rel in canonical.relationships
         },
     )
+
+
+# ---------------------------------------------------------------------------
+# Template-Ziel-Existenzprüfung (Phase 7.2 §4.2 — Stufe 2, ACTIVE-only)
+# ---------------------------------------------------------------------------
+
+
+def _validate_template_targets(
+    policies: tuple[Policy, ...],
+    canonical: _CanonicalSnapshot,
+    technical_view: _TechnicalView,
+) -> None:
+    """Existenz- und Versionsprüfung der Template-Ziel-Items.
+
+    Fehlergrenze: fehlendes Item im kanonischen Snapshot → ``ValidationError``;
+    Item vorhanden, aber fehlend in der technischen Sicht oder ohne gültiges
+    ``version`` → ``IntegrityViolation``. Nur ACTIVE-Policies; RETIRED-Templates
+    sind bereits strukturell validiert und blockieren nicht.
+    """
+    item_ids = {item["item_id"] for item in canonical.items}
+    for policy in policies:
+        if policy.status != "ACTIVE":
+            continue
+        for rule in policy.rules:
+            template = rule.action_template
+            if template is None:
+                continue
+            if template.item_id not in item_ids:
+                raise ValidationError("action_template item_id does not exist in the snapshot")
+            version = technical_view.item_versions.get(template.item_id)
+            if version is None:
+                raise IntegrityViolation("action_template item missing from technical view")
+            if type(version) is not int or version < 1:
+                raise IntegrityViolation("action_template item version is invalid")
 
 
 # ---------------------------------------------------------------------------
@@ -931,6 +1014,216 @@ def aggregate_condition_states(condition_states: tuple) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Proposal-Erzeugung (Phase 7.2 §6–§9)
+# ---------------------------------------------------------------------------
+
+
+def _supporting_rule_sort_key(rule: SupportingRule) -> tuple:
+    return (rule.policy_id, rule.policy_version, rule.rule_id, rule.rule_version)
+
+
+def _proposal_content(proposal: ActionProposal) -> dict[str, Any]:
+    """Vollständiger kanonischer Proposal-Inhalt ohne ID/Fingerprint/
+    approval_status (Phase 7.2 §9.2)."""
+    return {
+        "task_id": proposal.task_id,
+        "snapshot_source": proposal.snapshot_source,
+        "snapshot_sequence": proposal.snapshot_sequence,
+        "supporting_rules": [
+            {
+                "policy_id": rule.policy_id,
+                "policy_version": rule.policy_version,
+                "rule_id": rule.rule_id,
+                "rule_version": rule.rule_version,
+                "outcome": rule.outcome,
+                "priority": rule.priority,
+            }
+            for rule in proposal.supporting_rules
+        ],
+        "operation": proposal.operation,
+        "item_id": proposal.item_id,
+        "target_status": proposal.target_status,
+        "expected_version": proposal.expected_version,
+        "requires_evidence": proposal.requires_evidence,
+        "requires_reason": proposal.requires_reason,
+        "preconditions": list(proposal.preconditions),
+        "limitations": list(proposal.limitations),
+        "explanation": proposal.explanation,
+        "proposal_basis": proposal.proposal_basis,
+        "proposal_text_version": proposal.proposal_text_version,
+    }
+
+
+def _finalize_proposal(fields: dict[str, Any]) -> ActionProposal:
+    """Fingerprint/ID berechnen und ActionProposal montieren."""
+    partial = ActionProposal(
+        proposal_id="",
+        proposal_fingerprint="",
+        approval_status="PENDING",
+        **fields,
+    )
+    fingerprint = request_hash(_proposal_content(partial))
+    proposal_id = "proposal:" + request_hash(
+        {"domain": "rsm.phase7.proposal_id.v1", "proposal_fingerprint": fingerprint}
+    )
+    return replace(
+        partial, proposal_id=proposal_id, proposal_fingerprint=fingerprint
+    )
+
+
+def _proposal_limitations(
+    *,
+    has_conflict_report: bool,
+    has_bindings: bool,
+    has_unevaluable: bool,
+    has_conflicting: bool,
+    basis: str,
+) -> tuple[str, ...]:
+    """Generierungsregeln Phase 7.2 §8.3 — sortiert, dedupliziert."""
+    contributions = {
+        _LIM_TRANSITION_UNCHECKED,
+        _LIM_PROPOSAL_INERT,
+    }
+    if not has_conflict_report:
+        contributions.add(_LIM_NO_CONFLICT_REPORT)
+    if not has_bindings:
+        contributions.add(_LIM_NO_BINDINGS)
+    if has_unevaluable:
+        contributions.add(_LIM_NOT_EVALUABLE)
+    if has_conflicting:
+        contributions.add(_LIM_CONFLICTING)
+    if basis == "HISTORICAL_CONTEXT":
+        contributions.add(_LIM_HISTORICAL)
+    return tuple(sorted(contributions))
+
+
+def _generate_proposals(
+    *,
+    task_id: str,
+    source: str,
+    sequence: int,
+    basis: str,
+    matched: tuple[OutcomeRecord, ...],
+    rules_by_key: dict[tuple[str, int, str, int], PolicyRule],
+    item_versions: dict[str, int],
+    has_conflict_report: bool,
+    has_bindings: bool,
+    has_unevaluable: bool,
+    has_conflicting: bool,
+) -> tuple[ActionProposal, ...]:
+    """Deterministische Proposal-Erzeugung (Phase 7.2 §6.1).
+
+    Läuft nur nach eindeutiger Outcome-Auflösung; ``AMBIGUOUS_RULE_SET`` geht
+    der Gruppierung immer vor. Reine Funktion über dem Evaluationskontext.
+    """
+    outcomes = {record.outcome for record in matched}
+    if len(outcomes) != 1:
+        return ()
+    outcome = next(iter(outcomes))
+    target_status = _ACTION_OUTCOME_TARGET.get(outcome)
+    if target_status is None:
+        # "NO_ACTION" oder unbekanntes Outcome → kein Proposal
+        return ()
+
+    # Gruppen: Aktionsparameter-Menge → unterstützende Regeln
+    groups: dict[tuple, list[tuple[PolicyRule, OutcomeRecord]]] = {}
+    for record in matched:
+        rule = rules_by_key[
+            (record.policy_id, record.policy_version, record.rule_id, record.rule_version)
+        ]
+        if rule.action_template is None:
+            continue
+        template = rule.action_template
+        expected_version = item_versions[template.item_id]
+        key = (
+            template.operation,
+            template.item_id,
+            target_status,
+            expected_version,
+            template.requires_evidence,
+            template.requires_reason,
+        )
+        groups.setdefault(key, []).append((rule, record))
+
+    limitations = _proposal_limitations(
+        has_conflict_report=has_conflict_report,
+        has_bindings=has_bindings,
+        has_unevaluable=has_unevaluable,
+        has_conflicting=has_conflicting,
+        basis=basis,
+    )
+
+    proposals: list[ActionProposal] = []
+    for key in sorted(groups):
+        operation, item_id, group_target, expected_version, req_ev, req_reason = key
+        members = groups[key]
+        supporting = tuple(
+            sorted(
+                (
+                    SupportingRule(
+                        policy_id=record.policy_id,
+                        policy_version=record.policy_version,
+                        rule_id=record.rule_id,
+                        rule_version=record.rule_version,
+                        outcome=record.outcome,
+                        priority=rule.priority,
+                    )
+                    for rule, record in members
+                ),
+                key=_supporting_rule_sort_key,
+            )
+        )
+        # Dedup über die SupportingRule-Identität (kanonisch sortiert)
+        supporting = tuple(
+            dict.fromkeys(supporting)
+        )
+        descriptions: list[str] = []
+        seen_desc: set[str] = set()
+        for rule, _record in sorted(
+            members, key=lambda pair: (
+                pair[1].policy_id,
+                pair[1].policy_version,
+                pair[1].rule_id,
+                pair[1].rule_version,
+            )
+        ):
+            if rule.description not in seen_desc:
+                seen_desc.add(rule.description)
+                descriptions.append(rule.description)
+        try:
+            proposals.append(
+                _finalize_proposal(
+                    {
+                        "task_id": task_id,
+                        "snapshot_source": source,
+                        "snapshot_sequence": sequence,
+                        "supporting_rules": supporting,
+                        "operation": operation,
+                        "item_id": item_id,
+                        "target_status": group_target,
+                        "expected_version": expected_version,
+                        "requires_evidence": req_ev,
+                        "requires_reason": req_reason,
+                        "preconditions": (),
+                        "limitations": limitations,
+                        "explanation": " | ".join(descriptions),
+                        "proposal_basis": basis,
+                        "proposal_text_version": PROPOSAL_TEXT_VERSION,
+                    }
+                )
+            )
+        except Exception as exc:
+            first = supporting[0]
+            raise PolicyEvaluationError(
+                first.policy_id,
+                first.policy_version,
+                first.rule_id,
+                first.rule_version,
+            ) from exc
+    return tuple(proposals)
+
+
+# ---------------------------------------------------------------------------
 # Report-Montage und report_id (Abschnitte 9, 9.3)
 # ---------------------------------------------------------------------------
 
@@ -1029,9 +1322,12 @@ def evaluate_policy(
     canonical, source, sequence = _load_snapshot(snapshot)
     if canonical.task["task_id"] != task_id:
         raise ValidationError("task_id does not match the snapshot task")
-    _technical_view = _build_technical_view(canonical)  # 6.2: aufgebaut, in 7.1 ungenutzt
+    _technical_view = _build_technical_view(canonical)  # 6.2: technische Sicht
 
-    # 5. Optionale Analyse-Inputs validieren
+    # 5. Template-Ziel-Items gegen Snapshot und technische Sicht (7.2 §4.2)
+    _validate_template_targets(registered, canonical, _technical_view)
+
+    # 6. Optionale Analyse-Inputs validieren
     validated_report = (
         _validate_conflict_report(conflict_report, task_id, source, sequence, canonical)
         if conflict_report is not None
@@ -1182,6 +1478,38 @@ def evaluate_policy(
         )
     )
 
+    # 7. Proposal-Erzeugung (7.2 §6.1) — nach Outcome-Auflösung, vor Montage
+    rules_by_key = {
+        (p.policy_id, p.policy_version, r.rule_id, r.rule_version): r
+        for p in active_policies
+        for r in p.rules
+    }
+    basis = "CURRENT_SNAPSHOT" if isinstance(snapshot, Snapshot) else "HISTORICAL_CONTEXT"
+    try:
+        proposals = _generate_proposals(
+            task_id=task_id,
+            source=source,
+            sequence=sequence,
+            basis=basis,
+            matched=tuple(matched),
+            rules_by_key=rules_by_key,
+            item_versions=_technical_view.item_versions,
+            has_conflict_report=validated_report is not None,
+            has_bindings=bool(validated_bindings),
+            has_unevaluable=bool(unevaluable),
+            has_conflicting=bool(conflicting),
+        )
+    except RSMError:
+        raise
+    except Exception as exc:
+        raise PolicyEvaluationError("", 0, "", 0) from exc
+
+    report_limitations = (
+        (_LIMITATION_REPORT_BASE, _LIMITATION_REPORT_PROPOSALS)
+        if proposals
+        else (_LIMITATION_REPORT_BASE,)
+    )
+
     policy_set = tuple(
         sorted(
             {(p.policy_id, p.policy_version, p.status) for p in registered},
@@ -1203,7 +1531,8 @@ def evaluate_policy(
         unevaluable=tuple(unevaluable),
         conflicting=tuple(conflicting),
         skipped_policies=tuple(skipped),
-        limitations=_LIMITATIONS_71,
+        limitations=report_limitations,
+        proposals=proposals,
     )
 
     # report_id: kanonisches Eingabe-Dokument gemäß 9.3
@@ -1222,6 +1551,7 @@ def evaluate_policy(
             "conflicting": report_body.conflicting,
             "skipped_policies": report_body.skipped_policies,
             "limitations": report_body.limitations,
+            "proposals": report_body.proposals,
         },
         "conflict_report": validated_report,
         "analysis_bindings": validated_bindings,

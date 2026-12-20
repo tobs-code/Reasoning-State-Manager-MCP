@@ -578,7 +578,6 @@ class Phase7Tests(unittest.TestCase):
         )
         self.assertEqual(report.limitations, (
             "keine automatische Konfliktauflösung",
-            "keine aktionsvorschlagende Komponente in 7.1",
         ))
         # evaluations sortiert nach (policy_id, policy_version, rule_id, rule_version)
         keys = [(e.policy_id, e.policy_version, e.rule_id, e.rule_version) for e in report.evaluations]
