@@ -3,7 +3,6 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
-from copy import deepcopy
 from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
@@ -479,13 +478,13 @@ class ReasoningStateManager:
                 if future_event is not None:
                     raise IntegrityViolation("task watermark disagrees with event history")
                 provenance = ContextProvenance("projection", task_id)
-                context_task = ContextTask(deepcopy(task), provenance)
+                context_task = ContextTask(task, provenance)
                 context_snapshot = ContextSnapshot(
                     watermark,
-                    tuple(ContextItem(deepcopy(value), provenance) for value in current.items),
-                    tuple(ContextEvidence(deepcopy(value), provenance) for value in current.evidence),
-                    tuple(ContextItemEvidence(deepcopy(value), provenance) for value in current.item_evidence),
-                    tuple(ContextRelationship(deepcopy(value), provenance) for value in current.relationships),
+                    tuple(ContextItem(value, provenance) for value in current.items),
+                    tuple(ContextEvidence(value, provenance) for value in current.evidence),
+                    tuple(ContextItemEvidence(value, provenance) for value in current.item_evidence),
+                    tuple(ContextRelationship(value, provenance) for value in current.relationships),
                 )
                 events: tuple[ContextEvent, ...] = ()
                 included = include_events
@@ -508,7 +507,7 @@ class ReasoningStateManager:
                         if not isinstance(payload, dict):
                             raise IntegrityViolation("event payload must be a JSON object")
                         self._validate_event_contract(row, payload, task_id, row["event_seq"])
-                        converted.append(ContextEvent(deepcopy(dict(row)), ContextProvenance("event_log", task_id, row["event_seq"], row["event_id"])))
+                        converted.append(ContextEvent(dict(row), ContextProvenance("event_log", task_id, row["event_seq"], row["event_id"])))
                     events = tuple(converted)
                     if events:
                         first_event_seq = events[0].data["event_seq"]
@@ -953,15 +952,15 @@ class ReasoningStateManager:
                 raise ValidationError("invalid as_of_sequence")
             rows = conn.execute("SELECT * FROM events WHERE task_id = ? AND event_seq <= ? ORDER BY event_seq", (task_id, as_of_sequence)).fetchall()
             rebuilt, provenance = self._replay_prefix(rows, task_id, as_of_sequence)
-            task = deepcopy(rebuilt["task"])
+            task = dict(rebuilt["task"])
             task["last_event_seq"] = as_of_sequence
             task_context = ContextTask(task, provenance["task"])
             snapshot = ContextSnapshot(
                 as_of_sequence,
-                tuple(ContextItem(deepcopy(value), provenance["items"][key]) for key, value in sorted(rebuilt["items"].items())),
-                tuple(ContextEvidence(deepcopy(value), provenance["evidence"][key]) for key, value in sorted(rebuilt["evidence"].items())),
-                tuple(ContextItemEvidence(deepcopy(value), provenance["item_evidence"][key]) for key, value in sorted(rebuilt["item_evidence"].items(), key=lambda entry: entry[0])),
-                tuple(ContextRelationship(deepcopy(value), provenance["relationships"][key]) for key, value in sorted(rebuilt["relationships"].items())),
+                tuple(ContextItem(value, provenance["items"][key]) for key, value in sorted(rebuilt["items"].items())),
+                tuple(ContextEvidence(value, provenance["evidence"][key]) for key, value in sorted(rebuilt["evidence"].items())),
+                tuple(ContextItemEvidence(value, provenance["item_evidence"][key]) for key, value in sorted(rebuilt["item_evidence"].items(), key=lambda entry: entry[0])),
+                tuple(ContextRelationship(value, provenance["relationships"][key]) for key, value in sorted(rebuilt["relationships"].items())),
             )
             return HistoricalContextObject(1, as_of_sequence, watermark, task_context, snapshot)
 
