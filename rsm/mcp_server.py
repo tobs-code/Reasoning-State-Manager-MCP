@@ -54,37 +54,84 @@ def build_server(
 
     @server.tool()
     def rsm_get_context(request: str) -> dict:
-        """Stellt einen strukturierten RSM-Kontext für eine Task bereit.
+        """Returns the structured RSM state for an existing task.
 
-        `request` ist ein JSON-serialisiertes ContextRequest-Dokument (Pfad A:
-        Duplikat-Keys, NaN/Infinity und nicht-objektive Roots werden abgelehnt).
-        Die Antwort ist das Gateway-Kontextdokument oder ein strukturiertes
-        RequestError-Dokument. Ein erfolgreicher Aufruf ist read-only.
+        Use this to inspect the current (or a historical, point-in-time)
+        task state before reasoning about changes. `request` is a
+        JSON-serialized ContextRequest document; strict parsing rejects
+        duplicate keys, NaN/Infinity, and non-object roots. The response
+        is a context document (or a structured RequestError document)
+        containing the task, items, evidence, links, relationships,
+        optional event history, and sequence watermarks.
+
+        Watermarks: for kind=CURRENT, `snapshot_sequence` and
+        `issued_at_sequence` both report the task's current event
+        watermark. For kind=HISTORICAL, `snapshot_sequence` is the
+        as-of sequence and `issued_at_sequence` is the watermark at
+        issuance time; the as-of value is not a freshness reference.
+        A change request may pin its basis via `based_on`, whose
+        `sequence` must equal the task's current watermark at execution
+        time — otherwise the request is rejected with STALE_CONTEXT.
+
+        Read-only: a successful call never mutates persistent state,
+        writes no events, and records no idempotency entries. Calling it
+        is not required before submit or execute.
         """
         return gateway.get_context(request)
 
     @server.tool()
     def rsm_submit_change_request(request: str) -> dict:
-        """Reicht eine strukturierte Änderungsanfrage an den RSM ein.
+        """Validates a proposed change request without executing it.
 
-        `request` ist ein JSON-serialisiertes ChangeRequest-Dokument (Pfad A).
-        Die Antwort ist der Gateway-Validierungsbericht (inkl. Check-Matrix)
-        oder ein strukturiertes RequestError-Dokument. `valid=true` bedeutet
-        nur fachliche Validierung — keine ausgeführte Zustandsänderung.
+        Optional preflight step: `request` is a JSON-serialized
+        ChangeRequest document — a single JSON object; duplicate keys,
+        NaN/Infinity, and non-object roots are rejected. The response
+        is a validation report with a check matrix, context freshness,
+        and handoff consistency — or a structured RequestError document.
+        `valid=true` means the request passed gateway validation at the
+        evaluated watermark only; it is not an approval, not a
+        reservation, and not an execution.
+
+        Read-only: no mutation, no events, no idempotency records. This
+        tool is not a prerequisite for execute — `rsm_execute_change_request`
+        performs its own current validation. Approval consistency
+        (`APPROVED_CONSISTENT`) is structural consistency of the supplied
+        documents, not authentication or authorization.
         """
         return gateway.submit_change_request(request)
 
     @server.tool()
     def rsm_execute_change_request(request: str) -> dict:
-        """Führt einen strukturierten Change Request autoritativ aus.
+        """Authoritatively executes a change request against current state.
 
-        `request` ist ein JSON-serialisiertes ChangeRequest-Dokument (Pfad A:
-        Duplikat-Keys, NaN/Infinity und nicht-objektive Roots werden abgelehnt).
-        Die Antwort ist das Gateway-Execute-Envelope: `executed`/`replayed`,
-        `result`, `validation` und `error`. Fachliche Ablehnungen
-        (VALIDATION_ERROR, STALE_CONTEXT, IDEMPOTENCY_CONFLICT u. a.) sind
-        Daten im Envelope, keine Transportfehler. Ein Aufruf kann eine
-        persistente Zustandsänderung auslösen.
+        `request` is a JSON-serialized ChangeRequest document — a single
+        JSON object; duplicate keys, NaN/Infinity, and non-object roots
+        are rejected. The call re-validates against the live state and,
+        on success, performs the mutation through the deterministic core
+        — this can cause persistent state changes. Submit is not a
+        prerequisite; validation happens here regardless.
+
+        The response is an execute envelope: `executed`, `replayed`,
+        `result`, `evaluated_at_sequence`, `executed_at_sequence`,
+        `validation`, and `error`. Expected domain rejections
+        (VALIDATION_ERROR, STALE_CONTEXT, IDEMPOTENCY_CONFLICT,
+        COMMIT_OUTCOME_UNKNOWN, etc.) are structured data inside the
+        envelope — they are not MCP transport errors.
+
+        Idempotency scope is `(operation, idempotency_key)`. A retry of
+        the same logical operation must reuse the same idempotency key
+        and the same normalized request. Request equivalence is
+        determined from the canonical Core representation, not raw JSON
+        bytes. Core idempotency prevents
+        duplicate persisted mutations for the same operation and key.
+        `COMMIT_OUTCOME_UNKNOWN` (`executed: null`) means the commit
+        outcome could not be determined — it does not mean the mutation
+        failed; retry with the same key and request, never a new key.
+
+        Concurrent identical requests are not coalesced and may return
+        different gateway responses; the gateway does not offer full
+        linearizability. An `executed: true` result does not necessarily
+        mean this particular call performed the mutation.
         """
         return gateway.execute_change_request(request)
 

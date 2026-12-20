@@ -122,6 +122,54 @@ class MCPServerTests(unittest.TestCase):
         self.assertEqual(prompts, [])
         self.assertEqual(resources, [])
 
+    def test_tool_descriptions_publish_english_contract(self):
+        """Die publizierten Tool-Descriptions (FastMCP list_tools) sind
+        englisch und tragen die wesentlichen Vertragsaussagen — kein
+        bloßes Worter-Raten, sondern die tragenden Semantiken."""
+        tools = {t.name: t for t in asyncio.run(self.server.list_tools())}
+        self.assertEqual(
+            set(tools),
+            {
+                "rsm_get_context",
+                "rsm_submit_change_request",
+                "rsm_execute_change_request",
+            },
+        )
+        for name, tool in tools.items():
+            desc = tool.description
+            self.assertIsInstance(desc, str, name)
+            self.assertGreater(len(desc), 100, name)
+            # Englisch: keine deutschen Funktionswörter.
+            for german in ("und ", "der ", "die ", "das ", "ist ", "für "):
+                self.assertNotIn(german, desc.lower(), (name, german))
+
+        ctx = tools["rsm_get_context"].description.lower()
+        self.assertIn("read-only", ctx)
+        self.assertIn("never mutates", ctx)
+        # Watermark-Vertrag: based_on.sequence muss dem aktuellen
+        # Task-Watermark entsprechen, sonst STALE_CONTEXT.
+        self.assertIn("based_on", ctx)
+        self.assertIn("stale_context", ctx)
+        self.assertIn("watermark", ctx)
+
+        sub = tools["rsm_submit_change_request"].description.lower()
+        self.assertIn("valid=true", sub)
+        self.assertIn("not", sub)  # "not an approval / not a prerequisite"
+        self.assertIn("read-only", sub)
+        self.assertIn("prerequisite", sub)
+
+        exe = tools["rsm_execute_change_request"].description.lower()
+        self.assertIn("idempotency", exe)
+        self.assertIn("(operation, idempotency_key)", exe)
+        self.assertIn("commit_outcome_unknown", exe)
+        self.assertIn("coalesc", exe)  # "not coalesced"
+        self.assertIn("persistent state", exe)
+        # Präzisierungen: kanonische Request-Äquivalenz, COMMIT_OUTCOME_UNKNOWN
+        # ist kein dokumentierter Fehlschlag, keine Linearisierbarkeit.
+        self.assertIn("canonical", exe)
+        self.assertIn("does not mean the mutation", exe)
+        self.assertIn("linearizab", exe)
+
     def test_get_context_uses_gateway(self):
         doc = self._context_request()
         result = self._call(
