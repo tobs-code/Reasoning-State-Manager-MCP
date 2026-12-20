@@ -9,6 +9,98 @@ An LLM or external agent may **propose** changes. Only the deterministic core
 decides, against explicit rules, whether a change is permitted — and persists
 it atomically with its justification.
 
+## What can RSM be used for?
+
+RSM is designed for applications where AI agents or other automated systems
+need to work with persistent state — while keeping changes controlled,
+traceable, and verifiable.
+
+It is not tied to a specific industry, model, or agent framework. Its data
+model provides generic building blocks for representing tasks, facts,
+hypotheses, decisions, evidence, dependencies, and state changes.
+
+Typical application areas include:
+
+### AI agent workflows
+
+Give multiple agents a shared, persistent state instead of relying on
+separate chat histories or loosely synchronized memory files.
+
+- Track what an agent has discovered, proposed, decided, or left unresolved.
+- Preserve the evidence and context behind individual statements.
+- Detect conflicting information and structural dependencies.
+- Prevent agents from silently overwriting each other's state.
+- Keep a verifiable history of changes across sessions and agents.
+
+### Project and task management
+
+Use RSM as a structured state backend for projects involving multiple tasks,
+requirements, decisions, and dependencies.
+
+- Track requirements, implementation steps, decisions, and open questions.
+- Represent dependencies between tasks and work items.
+- Analyze which items may be affected by a proposed change.
+- Reconstruct the project state at an earlier point in time.
+- Maintain an auditable record of changes.
+
+### Engineering and maintenance workflows
+
+Manage the documented state surrounding technical systems, equipment, and
+maintenance processes.
+
+- Record observations, faults, inspections, and maintenance findings.
+- Attach measurement records, reports, and other evidence.
+- Link components, dependencies, and related findings.
+- Identify conflicting reports or incomplete information.
+- Track proposed and executed changes.
+
+RSM manages the documented workflow and its consistency. It does not replace
+machine diagnostics, safety controllers, or domain-specific engineering
+logic.
+
+### Requirements and change management
+
+Use RSM to track how requirements and technical decisions relate to each
+other over time.
+
+- Maintain traceability between requirements, evidence, and decisions.
+- Identify dependencies and potential change impact.
+- Detect explicitly represented structural conflicts.
+- Validate proposed changes before execution.
+- Reconstruct the state that a change was originally based on.
+
+### Research and evidence management
+
+Organize evolving investigations where findings, hypotheses, and evidence
+must remain distinguishable.
+
+- Track facts, hypotheses, decisions, and unresolved questions.
+- Associate sources and observations with individual findings.
+- Represent supporting and contradicting evidence.
+- Identify conflicting findings.
+- Preserve the history of how an investigation evolved.
+
+RSM tracks evidence and its relationships. It does not determine whether a
+source is reliable or a claim is scientifically true.
+
+### Risk, incident, and compliance tracking
+
+Use RSM as a traceable state layer for processes that require documented
+findings, dependencies, decisions, and corrective actions.
+
+Examples include IT incidents, risk assessments, audit findings, corrective
+actions, and change-control processes.
+
+---
+
+**The common principle:** RSM does not need to understand the domain itself.
+The application defines what its tasks, items, evidence, and relationships
+mean. RSM provides the deterministic state management, validation, history,
+and control mechanisms around them.
+
+RSM is infrastructure for building controlled, stateful workflows — not a
+ready-made project management, maintenance, or compliance application.
+
 ## Why not just chat history?
 
 Chat history is unstructured, unverifiable, and lossy. RSM replaces it with:
@@ -188,7 +280,7 @@ The test suite verifies, among other things:
 - **Replay** — `verify_replay` consistency checked independently after every
   scenario.
 
-**Current regression:** `977 passed, 596 subtests` (`pytest tests/`, Python
+**Current regression:** `1120 passed, 646 subtests` (`pytest tests/`, Python
 3.14). Crash tests cover the `ADD_ITEM` operation as the representative
 mutation path; other operations share the same transaction machinery.
 
@@ -417,10 +509,13 @@ repository root as the working directory, using an interpreter that has
 
 ## Project status
 
-The implementation through Phase 9 plus the Execute Gateway, MCP integration,
-and robustness test phase is **stable and frozen** at commit `8eda2c9`. There
-is no active development phase; further work happens only against a concrete,
-justified requirement.
+The implementation through Phase 10 is stable at milestone commit `62a079e`.
+
+The current regression suite reports **1120 passed tests and 646 subtests**.
+
+There is no active development phase. Further changes are driven by concrete
+requirements, reproducible defects, or demonstrated limitations rather than
+speculative feature expansion.
 
 ## Documentation
 
