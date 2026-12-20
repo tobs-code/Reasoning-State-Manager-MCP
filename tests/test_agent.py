@@ -2551,5 +2551,163 @@ class IntegrationTests(AgentGatewayBase):
         self.assertTrue(result.consistent)
 
 
+# ===========================================================================
+# Kontext-Finalisierung — context_id-Hash und Größenberechnung
+# (Phase 9 Kandidat D: einzelne Body-Serialisierung)
+# ===========================================================================
+
+
+class ContextFinalizeTests(AgentGatewayBase):
+    """Byte-Identität der context_id-Hash-Eingabe und exakte
+    Dokumentgrößenberechnung nach der Serialisierungs-Eliminierung."""
+
+    _DOMAIN = "rsm.phase8.context_id.v1"
+
+    def _expected_context_id(self, body: dict) -> str:
+        return "ctx:" + request_hash(
+            {"domain": self._DOMAIN, "document": body}
+        )
+
+    def _bodies(self):
+        return [
+            {"a": 1},
+            {"nested": {"list": [1, "zwei", None, True, 2.5], "deep": {"x": []}}},
+            {"unicode": "hällö — ünïcödé 🎉", "esc": "zeile\nmit\tTabs"},
+            {"items": [{"id": i, "v": "w" * (i % 7)} for i in range(50)]},
+            {"empty_list": [], "empty_dict": {}},
+            {},
+        ]
+
+    def test_wrapper_bytes_concatenation_identical(self):
+        # Direkter Byte-Vergleich: kanonischer Wrapper-Dump vs. Konkatenation
+        # aus body- und domain-Serialisierung (Sortierung document < domain).
+        for body in self._bodies():
+            expected = canonical_json(
+                {"domain": self._DOMAIN, "document": body}
+            ).encode("utf-8")
+            actual = (
+                '{"document":'
+                + canonical_json(body)
+                + ',"domain":'
+                + canonical_json(self._DOMAIN)
+                + '}'
+            ).encode("utf-8")
+            self.assertEqual(expected, actual)
+
+    def test_finalize_context_id_matches_request_hash(self):
+        for body in self._bodies():
+            document = dict(body)
+            result = self.gw._finalize_context_document(document)
+            self.assertEqual(
+                result["context_id"], self._expected_context_id(body)
+            )
+
+    def test_finalize_document_byte_identical_to_reference(self):
+        # Referenz: alter Algorithmus (Wrapper-Dump + vollständiger
+        # End-Dump) muss dasselbe Dokument und dieselbe context_id liefern.
+        for body in self._bodies():
+            reference = dict(body)
+            reference_body = {
+                k: v for k, v in reference.items() if k != "context_id"
+            }
+            reference["context_id"] = self._expected_context_id(reference_body)
+            candidate = self.gw._finalize_context_document(dict(body))
+            self.assertEqual(canonical_json(candidate), canonical_json(reference))
+            self.assertEqual(candidate, reference)
+
+    def test_finalize_size_formula_matches_full_dump(self):
+        for body in self._bodies():
+            if not body:
+                continue  # leerer Body → Fallback-Pfad
+            result = self.gw._finalize_context_document(dict(body))
+            actual = len(canonical_json(result).encode("utf-8"))
+            body_size = len(canonical_json(body).encode("utf-8"))
+            self.assertEqual(actual, body_size + 84)
+
+    def test_finalize_empty_body_uses_fallback_size(self):
+        result = self.gw._finalize_context_document({})
+        self.assertEqual(set(result), {"context_id"})
+        self.assertEqual(result["context_id"], self._expected_context_id({}))
+        actual = len(canonical_json(result).encode("utf-8"))
+        self.assertEqual(actual, len('{"context_id":"ctx:' + "0" * 64 + '"}'))
+
+    def test_finalize_existing_context_id_is_replaced(self):
+        document = {"a": 1, "context_id": "ctx:" + "f" * 64}
+        result = self.gw._finalize_context_document(document)
+        self.assertEqual(result["context_id"], self._expected_context_id({"a": 1}))
+        self.assertEqual(len(result), 2)
+
+    def test_finalize_size_boundary_exact(self):
+        baseline = self.gw._finalize_context_document({"payload": "x" * 100})
+        size = len(canonical_json(baseline).encode("utf-8"))
+        gw_at = AgentGateway(
+            self.rsm, limits=ContextLimits(max_context_document_bytes=size)
+        )
+        gw_at._finalize_context_document({"payload": "x" * 100})
+        gw_under = AgentGateway(
+            self.rsm, limits=ContextLimits(max_context_document_bytes=size - 1)
+        )
+        with self.assertRaises(ContextTooLarge):
+            gw_under._finalize_context_document({"payload": "x" * 100})
+
+    def test_finalize_unicode_size_boundary(self):
+        # Multibyte-Inhalte: Größe wird in UTF-8-Bytes gemessen.
+        body = {"text": "ü" * 200}
+        baseline = self.gw._finalize_context_document(dict(body))
+        size = len(canonical_json(baseline).encode("utf-8"))
+        gw_at = AgentGateway(
+            self.rsm, limits=ContextLimits(max_context_document_bytes=size)
+        )
+        gw_at._finalize_context_document(dict(body))
+        gw_under = AgentGateway(
+            self.rsm, limits=ContextLimits(max_context_document_bytes=size - 1)
+        )
+        with self.assertRaises(ContextTooLarge):
+            gw_under._finalize_context_document(dict(body))
+
+    def test_finalize_non_serializable_raises_type_error(self):
+        document = {"bad": object()}
+        with self.assertRaises(TypeError):
+            self.gw._finalize_context_document(document)
+
+    def test_get_context_context_id_deterministic(self):
+        first = self.gw.get_context(self._context_request())
+        second = self.gw.get_context(self._context_request())
+        self.assertEqual(first["context_id"], second["context_id"])
+        body = {k: v for k, v in first.items() if k != "context_id"}
+        self.assertEqual(
+            first["context_id"], self._expected_context_id(body)
+        )
+
+    # -- dynamische Größenberechnung (_context_document_size) --------------
+
+    def test_context_document_size_various_id_formats(self):
+        import rsm.agent as agent_module
+
+        bodies = [
+            {"a": 1},
+            {"unicode": "hällö 🎉", "n": [1, None, True, 2.5]},
+            {"deep": {"x": [{"y": "z" * 30}]}},
+        ]
+        ids = [
+            "ctx:" + "0" * 64,
+            "x",
+            "id-mit-andere-laenge-1234567890",
+            "ctx:äöü€🎉",  # Unicode-ID: UTF-8-Bytes, nicht Zeichen
+            'ctx:"escaped"\\\n' + "f" * 20,
+            "",
+        ]
+        for body in bodies:
+            body_json = canonical_json(body)
+            for cid in ids:
+                document = dict(body)
+                document["context_id"] = cid
+                expected = len(canonical_json(document).encode("utf-8"))
+                actual = agent_module._context_document_size(body_json, cid)
+                self.assertEqual(
+                    actual, expected, f"body={body!r} id={cid!r}"
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

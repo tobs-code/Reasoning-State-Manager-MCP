@@ -16,6 +16,7 @@ Rev. 1.5, §3.1):
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from collections.abc import Mapping
@@ -281,6 +282,28 @@ _CONTEXT_NOTE = (
 _FIRST_VIOLATION_LIMITATION = "validation reports first violated contract only"
 
 
+def _context_document_size(body_json: str, context_id: str) -> int:
+    """Exakte UTF-8-Größe des finalen Kontextdokuments ohne erneute
+    Vollserialisierung: kanonische Body-Bytes plus dem exakten Eintrag
+    ``,"context_id":<kanonischer Wert>``. Gilt nur für nicht-leere Bodies —
+    das Komma setzt einen weiteren Top-Level-Key voraus; die Länge ist
+    unabhängig von der Sortierposition des Eintrags.
+    """
+    return (
+        len(body_json.encode("utf-8"))
+        + len(b',"context_id":')
+        + len(canonical_json(context_id).encode("utf-8"))
+    )
+
+
+# Domain-Trennzeichen für die context_id-Bildung (Phase 8, §5.3).
+_CONTEXT_ID_DOMAIN = "rsm.phase8.context_id.v1"
+# Kanonische Serialisierung des Domain-Werts; byte-identisch zum Wert im
+# canonical_json-Wrapper, da nur zwei Top-Level-Keys existieren und
+# "document" lexikografisch vor "domain" sortiert.
+_CONTEXT_ID_DOMAIN_JSON = canonical_json(_CONTEXT_ID_DOMAIN)
+
+
 # ---------------------------------------------------------------------------
 # AgentGateway
 # ---------------------------------------------------------------------------
@@ -469,13 +492,31 @@ class AgentGateway:
             raise ContextTooLarge("context exceeds max_history_events")
 
     def _finalize_context_document(self, document: dict[str, Any]) -> dict[str, Any]:
-        """context_id Determinismus plus finale Größenmessung (§5.3, D8-15)."""
+        """context_id Determinismus plus finale Größenmessung (§5.3, D8-15).
+
+        Serialisiert ``body`` genau einmal. Die bisherige Hash-Eingabe
+        ``canonical_json({"domain": DOMAIN, "document": body})`` ist wegen
+        der Key-Sortierung ("document" < "domain") byte-identisch zur
+        Konkatenation ``{"document":<body>,"domain":<domain>}``; der
+        context_id-Hash bleibt damit unverändert. Die Dokumentgröße wird
+        für nicht-leere ``body`` aus der Body-Serialisierung plus dem
+        exakten ``context_id``-Eintrags-Overhead berechnet; für leeres
+        ``body`` fällt die Berechnung auf den bisherigen vollständigen
+        Dump zurück.
+        """
         body = {key: value for key, value in document.items() if key != "context_id"}
-        document["context_id"] = "ctx:" + request_hash(
-            {"domain": "rsm.phase8.context_id.v1", "document": body}
-        )
-        encoded = canonical_json(document).encode("utf-8")
-        if len(encoded) > self._limits.max_context_document_bytes:
+        body_json = canonical_json(body)
+        wrapper = (
+            '{"document":' + body_json + ',"domain":' + _CONTEXT_ID_DOMAIN_JSON + '}'
+        ).encode("utf-8")
+        document["context_id"] = "ctx:" + hashlib.sha256(wrapper).hexdigest()
+        if body:
+            document_size = _context_document_size(
+                body_json, document["context_id"]
+            )
+        else:
+            document_size = len(canonical_json(document).encode("utf-8"))
+        if document_size > self._limits.max_context_document_bytes:
             raise ContextTooLarge("context document exceeds max_context_document_bytes")
         return document
 
