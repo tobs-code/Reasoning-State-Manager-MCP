@@ -1,468 +1,308 @@
-# AGENTS.md — Reasoning State Manager (RSM)
+# AGENTS.MD — Reasoning State Manager (RSM)
 
-## 1. Projektziel
+Diese Datei ist die verbindliche Arbeits- und Architekturleitlinie für
+Coding-Agents, die am RSM-Repository arbeiten. Sie richtet sich ausschließlich
+an Agents, die Code, Tests oder Dokumentation dieses Repositories
+untersuchen, verändern oder erweitern.
 
-Der Reasoning State Manager (RSM) ist ein deterministisches Core-Modul zur Verwaltung des Wissens- und Entscheidungszustands einer Aufgabe.
+Die Nutzung von RSM durch externe Agenten über MCP ist nicht Gegenstand
+dieser Datei. Der entsprechende Vertrag steht in
+`docs/rsm-mcp-request-contract.md`.
 
-Er verwaltet insbesondere:
+## 1. Projektidentität und aktueller Stand
 
-- Tasks
-- Items / Claims
-- Evidence
-- Evidence-Zuordnungen
-- definierte Statusübergänge
-- unveränderliche Ereignishistorie
-- aktuelle Zustandsprojektionen
-- Idempotenz
-- überprüfbare Rekonstruktion durch Replay
+RSM ist ein deterministischer State- und Kontrollkernel für
+reasoning-basierte Workflows. Er verwaltet Tasks, Items (Fakten,
+Hypothesen, Entscheidungen, Constraints, offene Punkte), Evidence,
+Evidence-Zuordnungen und typisierte Relationships in einer append-only
+Ereignishistorie mit materialisierten Projektionen. Ein LLM oder externer
+Agent darf Änderungen vorschlagen; ausschließlich der deterministische Core
+entscheidet anhand expliziter Regeln, ob eine Änderung zulässig ist.
 
-Der RSM ist unabhängig von LLMs, Modellen, Providern und Agentenframeworks.
+Grundlegende Architekturziele (Priorität absteigend):
 
-**Grundprinzip:**
+1. State Integrity
+2. Atomicity
+3. Deterministic Behavior
+4. Idempotency
+5. Reconstructability
+6. Minimal Complexity
+7. Extensibility
 
-> Ein LLM oder Agent darf Zustandsänderungen vorschlagen. Ausschließlich der deterministische Core entscheidet anhand expliziter Regeln, ob eine Änderung zulässig ist.
+Stand: Die Implementierung der Phasen 1 bis 10 ist abgeschlossen und stellt
+einen stabilen Meilenstein dar (Meilenstein-Commit `62a079e`). Der
+zuletzt verifizierte vollständige Testlauf meldet `1120 passed,
+646 subtests` (`python -m pytest tests/`, Python 3.14). Es gibt keine
+aktive Entwicklungsphase. Weitere Änderungen erfordern einen konkreten Auftrag,
+reproduzierbare Fehler oder nachgewiesene Einschränkungen — keine
+spekulative Feature-Erweiterung.
 
-Der RSM bewertet nicht eigenständig, ob eine Aussage wahr ist. Er verwaltet nachvollziehbar, welche Aussagen existieren, welchen Status sie haben und welche Evidenz ihnen zugeordnet wurde.
+Implementierung, Tests und maßgebliche Spezifikationen sind gemeinsam zu
+prüfen. Abweichungen sind als Befund zu behandeln und dürfen nicht durch
+eine pauschale Quellenhierarchie aufgelöst werden. Architekturverträge und
+explizite Invarianten dürfen nicht allein deshalb als überholt gelten,
+weil der aktuelle Code davon abweicht.
 
 ## 2. Verbindliche Architekturprinzipien
 
-Diese Prinzipien haben Vorrang vor Implementierungskomfort und Funktionsumfang.
+Diese Invarianten sind im Code und in den Spezifikationen verankert. Sie
+dürfen durch Änderungen nicht abgeschwächt werden.
 
-### 2.1 Deterministischer Core
+- **Event Log ist die maßgebliche Historie.** `events` ist append-only
+  (durch SQLite-Trigger erzwungen: kein UPDATE, kein DELETE). Die
+  Reihenfolge ergibt sich ausschließlich aus `event_seq` pro Task,
+  niemals aus Zeitstempeln.
+- **Projectionen sind abgeleitete Zustände.** Tabellen `tasks`, `items`,
+  `evidence`, `item_evidence`, `relationships` sind materialisierte
+  Projektionen der Historie. `verify_replay` rekonstruiert den Zustand aus
+  den Events und vergleicht ihn mit der gespeicherten Projektion.
+- **Der Core kontrolliert alle persistenten Mutationen.**
+  `ReasoningStateManager` (`rsm/core.py`) ist die einzige Stelle, die
+  fachliche Schreibregeln implementiert. Storage (`rsm/storage.py`) ist ein
+  Adapter ohne Domänenentscheidungen; der Gateway orchestriert, mutiert
+  aber nie direkt.
+- **Mutationen sind atomar.** Jede Schreiboperation läuft in einer
+  `BEGIN IMMEDIATE`-Transaktion und committed Projektion, Events und
+  Idempotency-Record gemeinsam — oder gar nicht.
+- **Idempotenz ist Teil des Schreibvertrags.** Jede Mutation benötigt einen
+  `idempotency_key`. Gleicher Key + gleicher kanonischer Request liefert
+  die gespeicherte Response; gleicher Key + abweichender Request wirft
+  `IdempotencyConflict`. Es entstehen keine doppelten Mutationen oder
+  Events.
+- **Replay und Idempotenz haben definierte Garantien.** Korrupte oder
+  nicht unterstützte Idempotency-Records werden als `IntegrityViolation`
+  behandelt, niemals als erfolgreicher Replay.
+- **Analysen sind read-only und deterministisch.** Alle Analyse-,
+  Rekonstruktions-, Validierungs- und Simulationspfade verändern keinen
+  Zustand, schreiben keine Events und erzeugen keine Idempotency-Records.
+- **RSM beurteilt keine Wahrheit.** `SUPPORTS`/`CONTRADICTS`/`CONTEXT` sind
+  Beziehungen, keine Beweise. RSM verwaltet Status und Provenienz, nicht
+  Korrektheit externer Aussagen.
+- **Vorschlag, Approval und Ausführung sind getrennte Vorgänge.**
+  `propose_transition` ist read-only; `apply_transition` vertraut keinem
+  früheren Vorschlag und validiert vollständig erneut. `APPROVED_CONSISTENT`
+  ist strukturelle Konsistenz von Handoff-Dokumenten — keine Autorisierung.
+- **Keine impliziten Kaskaden.** Keine automatische Konfliktauflösung,
+  keine versteckte Statusfortpflanzung, keine impliziten Schreibpfade
+  außerhalb der Core-Operationen.
 
-- Fachliche Regeln liegen ausschließlich im Core.
-- Die Transition-Matrix liegt zentral und darf nicht über mehrere Module verteilt werden.
-- Versionsprüfung, Idempotenz und Replay-Regeln sind Core-Verantwortung.
-- Der Storage-Adapter darf keine fachlichen Entscheidungen treffen.
-- Gleiche Eingaben und gleicher Ausgangszustand müssen zu gleichen fachlichen Ergebnissen führen.
-- Zufällige IDs und Zeitstempel dürfen die fachliche Entscheidung nicht beeinflussen.
+Weitere nachweisbare Invarianten:
 
-### 2.2 Klare Verantwortungsgrenzen
+- Transitionen sind zentral in `rsm/transitions.py` definiert
+  (`TRANSITIONS`, `FINAL_REQUIRING_SUPPORT`, `validate_transition`). Kein
+  anderes Modul implementiert eigene Übergangsregeln.
+- Item-Content, Item-Metadaten, Evidence-Inhalt und Evidence-Provenance
+  sind nach Erstellung unveränderlich (Schema erzwingt `content_revision = 1`).
+- Cross-Task-Referenzen sind unzulässig: Compose-Keys und
+  `CHECK`-Constraints im Schema plus typisierte Core-Fehler
+  (`CrossTaskReferenceError`) sichern Task-Grenzen.
+- Zeitstempel werden per injizierbarer `Clock` (`rsm/clock.py`) erzeugt;
+  die fachliche Entscheidung darf nicht von Zeit oder Zufall abhängen.
+- Fehler werden als typisierte `RSMError`-Subklassen (`rsm/errors.py`)
+  propagiert; rohe SQLite-Fehler verlassen die öffentliche API nicht.
+  Fehlgeschlagene Schreibvorgänge hinterlassen keinen Teilzustand.
 
-| Komponente | Verantwortung |
+## 3. Komponenten und Verantwortungsgrenzen
+
+Alle Module liegen im Paket `rsm/`.
+
+| Modul | Verantwortung |
 |---|---|
-| Core | Fachregeln, Validierung, Transitionen, Idempotenz, Replay |
-| Storage | Persistenz und technische Datenbankoperationen |
-| API | Strukturierte Requests, Responses und Fehler |
-| Agent / LLM | Vorschläge und externe Eingaben |
-| Evidence | Nachvollziehbare Referenzen und Inhalte |
-| Event Log | Unveränderliche Änderungshistorie |
-
-SQLite ist ein persistenter Adapter und nicht der Ort für fachliche Logik.
-
-### 2.3 Keine impliziten Wahrheitsentscheidungen
-
-Folgendes ist ausdrücklich unzulässig:
-
-- Evidence automatisch als Beweis behandeln.
-- Ein Item allein aufgrund vorhandener Evidence bestätigen.
-- LLM-Bewertungen automatisch in Statusübergänge umwandeln.
-- Confidence-Scores als Ersatz für explizite Zustandsregeln verwenden.
-- Aus einer Evidence-Verknüpfung eine Bestätigung ableiten.
-
-Eine Evidence-Verknüpfung beschreibt ausschließlich eine Zuordnung.
-
-`SUPPORTS`, `CONTRADICTS` und `CONTEXT` sind Beziehungen, keine Wahrheitsgarantien.
-
-### 2.4 Keine versteckten Schreiboperationen
-
-Jede persistente Zustandsänderung muss:
-
-1. durch eine definierte Core-Operation erfolgen,
-2. vollständig validiert werden,
-3. innerhalb einer Transaktion stattfinden,
-4. ein entsprechendes Event erzeugen,
-5. die Projektion und das Event Log konsistent halten.
-
-Keine direkte Statusänderung außerhalb dieses Ablaufs.
-
-## 3. Arbeitsweise des Coding-Agents
-
-### 3.1 Vor jeder Implementierung
-
-Zuerst das vorhandene Repository untersuchen:
-
-- Verzeichnisstruktur
-- vorhandene Module
-- bestehende Architekturentscheidungen
-- Abhängigkeiten
-- Teststruktur
-- Python-Version und unterstützte Laufzeitumgebung
-- vorhandene Konventionen
-
-Keine Greenfield-Struktur voraussetzen, bevor das Repository tatsächlich untersucht wurde.
-
-Bestehende Implementierungen und Entscheidungen nicht ohne Begründung ersetzen.
-
-Wenn eine bestehende Architekturentscheidung mit dieser Datei kollidiert, den Konflikt benennen und vor einer grundlegenden Änderung klären.
-
-### 3.2 Kleine, überprüfbare Schritte
-
-- Kleine Änderungen gegenüber großen Umbauten bevorzugen.
-- Jede Änderung muss einen klaren Zweck haben.
-- Keine unnötigen Abstraktionsschichten.
-- Keine vorsorglichen Frameworks.
-- Keine spekulativen Erweiterungen.
-- Keine Änderungen außerhalb des vereinbarten Umfangs.
-
-Nach jedem sinnvollen Implementierungsschritt:
-
-1. Tests ausführen.
-2. Ergebnisse prüfen.
-3. Regressionen untersuchen.
-4. Änderungen nachvollziehbar dokumentieren.
-
-Keine Tests als erfolgreich melden, die nicht tatsächlich ausgeführt wurden.
-
-### 3.3 Keine stillschweigenden Architekturentscheidungen
-
-Bei unklaren Anforderungen:
-
-- Problem konkret beschreiben.
-- Betroffene Invarianten benennen.
-- Mögliche Lösungen gegenüberstellen.
-- Vor einer irreversiblen oder grundlegenden Entscheidung Rückfrage stellen.
-
-Nicht eigenmächtig eine fachliche Bedeutung erfinden.
-
-Insbesondere Statussemantik, Event-Verträge und Persistenzgarantien dürfen nicht aus Bequemlichkeit verändert werden.
-
-## 4. Phase 1 — Stable Core
-
-Phase 1 ist bewusst eng begrenzt.
-
-Ziel ist ein kleiner, zuverlässiger und vollständig testbarer Core.
-
-### Vorgesehener Funktionsumfang
-
-- `create_task`
-- `add_item`
-- `add_evidence`
-- `link_evidence`
-- `get_item`
-- `list_items`
-- `propose_transition`
-- `apply_transition`
-- `get_events`
-- `get_snapshot`
-- `verify_replay`
-
-`assess_evidence` ist zunächst optional und nicht Bestandteil des notwendigen Phase-1-Funktionsumfangs.
-
-### Nicht Bestandteil von Phase 1
-
-Folgende Funktionen dürfen nicht eigenständig vorgezogen werden:
-
-- MCP-Integration
-- LLM-Integration
-- automatische Wahrheitsbewertung
-- automatische Widerspruchserkennung
-- Dependency Engine
-- Vektordatenbank
-- semantische Suche
-- automatische Konfliktauflösung
-- persistente Transition-Proposals
-- vollständige Content-Revisionsverwaltung
-- Hash-Chaining oder kryptografische Event-Signaturen
-- verteilte Datenbankunterstützung
-- zusätzliche Agenten- oder Workflow-Frameworks
-
-Diese Funktionen können später separat bewertet werden.
-
-## 5. Datenintegrität
-
-### 5.1 Unveränderliche Inhalte
-
-Nach Erstellung sind folgende Inhalte in Phase 1 unveränderlich:
-
-- Item-Content
-- Item-Metadaten
-- Evidence-Inhalt
-- Evidence-Provenance
-- bereits gespeicherte Events
-
-Eine spätere Inhaltsänderung ist keine normale Statusänderung und benötigt ein eigenes, ausdrücklich entworfenes Revisionsmodell.
-
-### 5.2 Event Log
-
-Das Event Log ist append-only.
-
-- Keine Updates bestehender Events.
-- Keine Löschung bestehender Events.
-- Monotone `event_seq` pro Task.
-- Eindeutigkeit von `(task_id, event_seq)`.
-- Event-Payloads müssen Replay ermöglichen.
-- Event-Payloads enthalten eine `schema_version`.
-
-Die Event-Reihenfolge wird ausschließlich anhand der Sequenznummer bestimmt, niemals anhand von Zeitstempeln.
-
-### 5.3 Projektion und Replay
-
-Der aktuelle Datenbankzustand ist eine materialisierte Projektion der Ereignishistorie.
-
-`verify_replay()` muss:
-
-1. Events in Sequenzreihenfolge lesen.
-2. den Zustand deterministisch rekonstruieren.
-3. die rekonstruierte Projektion mit dem gespeicherten Zustand vergleichen.
-4. Abweichungen eindeutig melden.
-
-Replay darf keine automatische Reparatur durchführen.
-
-Eine Reparaturfunktion wäre eine eigenständige spätere Operation.
-
-### 5.4 Cross-Task-Integrität
-
-Referenzen zwischen Items, Evidence und Events müssen zur gleichen Task gehören.
-
-Eine einfache Existenzprüfung reicht nicht.
-
-Die Datenbank soll Cross-Task-Referenzen zusätzlich durch geeignete zusammengesetzte Foreign Keys absichern, soweit das Schema dies ermöglicht.
-
-Der Core muss entsprechende Fehler ebenfalls als typisierte Fehler behandeln.
-
-## 6. Transitionen
-
-Alle erlaubten Statusübergänge werden zentral definiert.
-
-Vorgesehener Ort:
-
-`core/transitions.py`
-
-Kein anderes Modul darf eigene Transition-Regeln implementieren.
-
-### 6.1 Propose und Apply
-
-`propose_transition()`:
-
-- ist read-only,
-- prüft die grundsätzliche Zulässigkeit,
-- verändert keine Daten,
-- erzeugt kein Event,
-- stellt keine Freigabe dar.
-
-`apply_transition()`:
-
-- vertraut keinem vorherigen Proposal,
-- liest den aktuellen Zustand erneut,
-- prüft die erwartete Version,
-- validiert die Transition vollständig erneut,
-- prüft Evidence-Referenzen,
-- führt die Änderung atomar aus.
-
-Ein Proposal ist weder Berechtigung noch Sicherheitstoken.
-
-### 6.2 Statussemantik
-
-Die vorgesehene Statusmatrix ist Teil des Phase-0-Designs.
-
-Sie darf nicht eigenständig erweitert oder umgedeutet werden.
-
-Insbesondere folgende Punkte müssen fachlich geklärt sein, bevor die endgültige Matrix implementiert wird:
-
-- Bedeutung von `CONFIRMED` bei `DECISION`
-- Unterschied zwischen `CONFIRMED` und `RESOLVED`
-- Wiederaktivierung abgelehnter Hypothesen
-- erneute Prüfung invalidierter Items
-- Lebenszyklus von `OPEN`
-
-Wenn diese Punkte nicht eindeutig entschieden sind, die Implementierung der betroffenen Regeln zurückstellen und die offenen Entscheidungen dokumentieren.
-
-## 7. Transaktionen und Idempotenz
-
-### 7.1 Atomarität
-
-Eine erfolgreiche Schreiboperation muss alle zugehörigen Änderungen gemeinsam committen:
-
-- Projektion
-- Event
-- Event-Sequenz
-- Idempotency Record
-
-Ein Fehler an beliebiger Stelle muss die gesamte Transaktion zurückrollen.
-
-Es darf keinen Zustand geben, in dem eine Mutation erfolgreich gespeichert wurde, das zugehörige Event aber fehlt.
-
-### 7.2 SQLite
-
-Vorgesehene Konfiguration für Phase 1:
-
-- Foreign Keys aktiviert
-- WAL-Modus
-- `synchronous = FULL`
-- begrenzter `busy_timeout`
-- `BEGIN IMMEDIATE` für Schreibtransaktionen
-- kurze Transaktionen
-- explizites Commit und Rollback
-
-Keine externen Aufrufe innerhalb einer Transaktion.
-
-Keine LLM-Aufrufe innerhalb einer Transaktion.
-
-Keine unbegrenzten Retry-Schleifen bei Datenbankkonflikten.
-
-SQLite wird in Phase 1 nicht als verteilte oder netzwerkbasierte Datenbank behandelt.
-
-### 7.3 Idempotenz
-
-Idempotency Keys sind Bestandteil des öffentlichen Schreibvertrags.
-
-Regeln:
-
-- Gleicher Key und gleicher Request: ursprüngliche Response zurückgeben.
-- Gleicher Key und anderer Request: `IdempotencyConflict`.
-- Keine doppelte Mutation.
-- Kein doppeltes Event.
-- Idempotency Record und Mutation werden atomar gespeichert.
-
-Der Request-Hash muss aus einer kanonischen Darstellung der fachlichen Requestdaten entstehen.
-
-Zufällige interne IDs und Zeitstempel gehören nicht in den fachlichen Request-Hash.
-
-## 8. Fehlerbehandlung
-
-Keine rohen SQLite-Ausnahmen über die externe API durchreichen.
-
-Fehler müssen strukturiert und typisiert sein.
-
-Vorgesehene Fehlerklassen umfassen unter anderem:
-
-- `ValidationError`
-- `TaskNotFound`
-- `ItemNotFound`
-- `EvidenceNotFound`
-- `InvalidTransition`
-- `VersionConflict`
-- `IdempotencyConflict`
-- `CrossTaskReferenceError`
-- `MissingEvidenceOrReason`
-- `StorageBusy`
-- `IntegrityViolation`
-- `StorageError`
-
-Fehler dürfen nicht stillschweigend in Erfolg, leere Ergebnisse oder alternative Zustände umgewandelt werden.
-
-Insbesondere gilt:
-
-> Ein fehlgeschlagener Schreibvorgang darf niemals einen teilweise veränderten persistenten Zustand hinterlassen.
-
-## 9. Testpflichten
-
-Tests sind Bestandteil der Implementierung und keine nachträgliche Qualitätssicherung.
-
-Mindestens folgende Invarianten müssen geprüft werden:
-
-| Invariante | Erwartung |
-|---|---|
-| State Integrity | Projektion und Event Log sind konsistent |
-| Atomicity | Fehler hinterlassen keine Teiländerungen |
-| No Silent Mutation | Jede Mutation erzeugt ein Event |
-| Deterministic Transitions | Nur definierte Übergänge sind möglich |
-| Version Integrity | Veraltete Versionen werden abgelehnt |
-| Evidence Separation | Evidence bedeutet keine Bestätigung |
-| Cross-Task Integrity | Fremde Referenzen werden abgelehnt |
-| Idempotency | Wiederholungen erzeugen keine Duplikate |
-| Reconstructability | Replay rekonstruiert den Zustand |
-| Event Immutability | Events können nicht geändert oder gelöscht werden |
-| Concurrency | Parallele Schreibzugriffe verletzen keine Invarianten |
-| Time Determinism | Zeitstempel bestimmen nicht die Event-Reihenfolge |
-
-### Negativtests
-
-Explizit testen:
-
-- ungültige Transition
-- veraltete Version
-- fehlende Evidence
-- unbekannte Evidence
-- Cross-Task-Referenz
-- doppelter Idempotency Key mit abweichendem Request
-- Fehler beim Event-Insert
-- Fehler nach einer Projektion-Änderung
-- parallele identische Requests
-- parallele konkurrierende Transitionen
-- manipulierte Projektion
-- fehlende oder beschädigte Events
-- fehlerhaftes Event-Payload
-
-Tests müssen das tatsächliche Verhalten prüfen und dürfen nicht nur interne Implementierungsdetails bestätigen.
-
-## 10. Codequalität
-
-- Klare Modulgrenzen.
-- Kleine Funktionen mit eindeutiger Verantwortung.
-- Typisierte Requests, Responses und Fehler.
-- Explizite Abhängigkeiten.
-- Injizierbare Clock.
-- Keine versteckten globalen Zustände.
-- Keine unnötigen externen Abhängigkeiten.
-- Keine übermäßige Abstraktion.
-- Keine Duplikation fachlicher Regeln.
-
-Code soll nachvollziehbar und wartbar bleiben.
-
-Eine einfachere Lösung ist vorzuziehen, sofern sie dieselben Invarianten erfüllt.
-
-## 11. Dokumentation und Änderungsnachweise
-
-Bei Architekturänderungen dokumentieren:
-
-- Ausgangsproblem
-- betroffene Invariante
-- getroffene Entscheidung
-- technische Konsequenzen
-- neue oder geänderte Tests
-
-Bestehende Architekturentscheidungen nicht stillschweigend überschreiben.
-
-Bei offenen Punkten klar zwischen folgenden Kategorien unterscheiden:
-
-- entschieden
-- vorgeschlagen
-- noch offen
-- technisch umgesetzt
-- getestet
-- nicht getestet
-
-Eine geplante Funktion darf nicht als implementiert dargestellt werden.
-
-## 12. Abschlussbericht jeder Implementierungsphase
-
-Nach Abschluss eines Arbeitsschritts eine kurze, überprüfbare Zusammenfassung liefern:
-
-1. Was wurde geändert?
-2. Welche Dateien wurden angelegt oder geändert?
-3. Welche Architekturentscheidungen wurden umgesetzt?
-4. Welche Invarianten werden dadurch abgesichert?
-5. Welche Tests wurden ausgeführt?
-6. Wie lautet das tatsächliche Testergebnis?
-7. Welche Punkte sind noch offen?
-8. Gibt es bekannte Einschränkungen oder Risiken?
-
-Keine unbelegten Aussagen wie „vollständig sicher“, „race-condition-frei“ oder „100 % deterministisch“.
-
-Solche Aussagen müssen auf konkrete Eigenschaften und Tests zurückgeführt werden.
-
----
-
-## 13. Oberste Priorität
-
-Die Prioritäten des Projekts lauten:
-
-1. **State Integrity**
-2. **Atomicity**
-3. **Deterministic Behavior**
-4. **Idempotency**
-5. **Reconstructability**
-6. **Minimal Complexity**
-7. **Extensibility**
-
-Neue Funktionen dürfen keine dieser Eigenschaften schwächen.
-
-Der RSM soll zuerst ein kleiner, verlässlicher Zustandsmanager sein.
-
-Erst wenn dieser Core nachweisbar stabil ist, werden zusätzliche Fähigkeiten erwogen.
-
-**Leitgedanke:**
-
-> Nicht möglichst viel Reasoning speichern. Sondern jederzeit nachvollziehbar wissen, was der aktuelle Zustand ist, wie er entstanden ist und ob er sich zuverlässig rekonstruieren lässt.s
+| `rsm/core.py` | `ReasoningStateManager` — alle Fachregeln, Validierung, Transitionen, Idempotenz, Replay, Context-Reconstruction, Analyse-Orchestrierung. **Einzige persistente Mutationsinstanz.** |
+| `rsm/storage.py` | `SQLiteStore` — Schema, Connection-Konfiguration (WAL, `synchronous=FULL`, `busy_timeout=5000`, Foreign Keys), `transaction()` (`BEGIN IMMEDIATE`), Read-Transaktionen. Keine Fachlogik. |
+| `rsm/transitions.py` | Zentrale Transition-Matrix und `validate_transition`. |
+| `rsm/models.py` | Datentypen, Enums, Result-Objekte (`Snapshot`, `ContextObject`, `AnalysisResult`, `ConflictReport`, `DecisionReport`, `SimulationReport`, `ReplayResult`, `ReplayRecord`, `TaskListPage`, …). |
+| `rsm/errors.py` | Typisierte Fehlerhierarchie (`RSMError` und Subklassen). |
+| `rsm/canonical.py` | Kanonische JSON-Serialisierung und Request-Hashing (dependency-frei). |
+| `rsm/clock.py` | `Clock`-Protokoll, `SystemClock`, `iso_now`. |
+| `rsm/traversal.py` | Reine, deterministische BFS-Graphdurchquerung (bounded, mit Truncation-Gründen). |
+| `rsm/conflicts.py` | Read-only Konfliktanalyse über kanonische Snapshots und externe `ConflictRule`-Protokolle. Kein Storage-Zugriff. |
+| `rsm/policy.py` | Read-only Policy-Evaluation (`evaluate_policy`) über aufrufergelieferte Snapshots → `DecisionReport` mit `ActionProposal`-Daten. Kein Storage-Zugriff, keine Ausführung. |
+| `rsm/simulation.py` | Read-only Dry-Run (`simulate_changes`, `simulate_proposals`) → `SimulationReport`. Kein Storage-Zugriff, keine Freigabe. |
+| `rsm/approval.py` | `validate_approved_proposal` — reine 12-Punkte-Handoff-Konsistenzprüfung. Read-only, keine Persistenz. |
+| `rsm/agent.py` | `AgentGateway` — Validierungs-, Kontext- und Execute-Fassade für externe Agenten. Orchestriert Core-Methoden innerhalb der Idempotenzklammer; implementiert keine eigene Mutation. Enforcing von `ContextLimits` und Request-Größen. |
+| `rsm/mcp_server.py` | Optionaler MCP-Adapter (stdio, FastMCP) — reine Transport-/Übersetzungsschicht zu `AgentGateway`. Keine Fachlogik. |
+
+Write-Pfade (persistente Mutationen) ausschließlich über die Core-Methoden
+`create_task`, `add_item`, `add_evidence`, `link_evidence`,
+`create_relationship`, `change_relationship`, `revoke_relationship`,
+`apply_transition` — alle mit `idempotency_key`, alle in
+`store.transaction()`.
+
+Die Gateway-Methoden `create_task` und `execute_change_request` sind keine
+eigenständigen Mutationspfade: sie orchestrieren ausschließlich diese
+Core-Methoden innerhalb der Idempotenzklammer (Probe → Gates → Core-Aufruf
+→ Read-Back) und enthalten keine eigene Schreiblogik.
+
+Read-only-Pfade (keine Mutation, keine Events, keine Idempotency-Records):
+alle übrigen Core-Methoden (`get_*`, `list_*`, `propose_transition`,
+`verify_replay`, `reconstruct_*`, `analyze_*`, `validate_change`,
+`idempotent_replay`, `get_snapshot`, `get_events`) sowie die
+Gateway-Methoden `get_context`, `submit_change_request`, `verify_replay`,
+`list_tasks`, `analyze_item_graph` und die freien, storage-freien
+Funktionen `evaluate_policy`, `simulate_changes`, `simulate_proposals`,
+`validate_approved_proposal`.
+
+## 4. Technische Garantien und Grenzen
+
+Dokumentiert ist nur, was Code und Tests belegen. Keine Garantie darf
+stärker formuliert werden, als sie technisch nachgewiesen ist.
+
+**Garantien:**
+
+- Atomarität: Projektion + Events + Idempotency-Record committen gemeinsam
+  oder gar nicht (getestet inkl. Crash-Szenarien auf Datei-SQLite).
+- Idempotenz pro `(operation, idempotency_key)`: gleicher kanonischer
+  Request → gespeicherte Response; abweichender Request →
+  `IdempotencyConflict`. Der Request-Hash basiert auf dem kanonischen
+  Core-Request (`_core_request_*`-Builder), nicht auf rohen JSON-Bytes.
+- Determinismus der Übergänge: nur in `transitions.py` definierte
+  Übergänge; `apply_transition` prüft `expected_version` und validiert
+  vollständig neu.
+- Append-only Events mit monotone `event_seq` pro Task, Eindeutigkeit
+  `(task_id, event_seq)`, `schema_version` im Payload.
+- `verify_replay` rekonstruiert aus dem Event Log und vergleicht mit der
+  Projektion; Inkonsistenzen werden als `IntegrityViolation` geworfen
+  (kein stilles `consistent: false`, keine Auto-Reparatur).
+- Read-only-Pfade erzeugen keine Events und keine Idempotency-Records.
+
+**Explizite Nicht-Garantien:**
+
+- **Kein Concurrent Coalescing:** konkurrierende Core-Schreibtransaktionen
+  werden durch SQLite `BEGIN IMMEDIATE` serialisiert. Daraus folgt kein
+  Single-Flight- oder Concurrent-Coalescing-Verhalten auf Gateway-Ebene;
+  beide Caller können `executed: true` sehen.
+- **Keine Gateway-Linearizierbarkeit:** Snapshot-Lesevorgänge und
+  Gate-Auswertung sind nicht gegen konkurrierende Commits linearisiert;
+  Korrektheit entsteht über die Idempotenz-Probes und die atomaren
+  Core-Prüfungen.
+- **`executed`/`replayed`-Semantik:** `replayed: true` bedeutet, dass die
+  gespeicherte Response zurückgegeben wurde. `executed: true` bedeutet
+  nicht zwingend, dass *dieser* Aufruf mutiert hat — ein paralleler
+  identischer Request kann bereits committet haben. `executed: null` bei
+  `COMMIT_OUTCOME_UNKNOWN` heißt: der Commit-Ausgang ist unbekannt; Retry
+  nur mit demselben Key und identischem Request, niemals mit neuem Key.
+- **`APPROVED_CONSISTENT` ist keine Autorisierung:** die Handoff-Prüfung
+  belegt nur strukturelle Konsistenz der eingereichten Dokumente.
+  Authentifizierung und Autorisierung liegen außerhalb von RSM.
+- **MCP-Transport:** nur stdio, kein Netzwerk-Listener, keine
+  Authentifizierung/Autorisierung auf Transportebene. Schutzmechanismen
+  sind ausschließlich Gateway-Validierung und `ContextLimits`.
+- **`list_tasks`-Pagination:** Keyset über `(created_at, task_id)`.
+  Innerhalb jeder Seite gilt die Sortierung; über Seiten hinweg gibt es
+  keinen stabilen Snapshot — Tasks können zwischen Seiten erscheinen oder
+  fehlen.
+  Der Cursor ist ein opaker Positionsmarker und muss unverändert
+  zurückgegeben werden.
+- **Graph-Analyse:** nur `ACTIVE`-Relationships; `DEPENDENCIES` folgt
+  `DEPENDS_ON`/`REQUIRES` vorwärts, `IMPACT` folgt diesen rückwärts plus
+  `RELATES_TO`/`CONTRADICTS` symmetrisch. Begrenzt durch `max_depth`/
+  `max_nodes` (Gateway: `max_depth` ≤ 1000, Default 64; `max_nodes` ≤ 1000,
+  Default 500); `complete: false` mit `incomplete_reasons` signalisiert
+  Truncation. Ergebnisse sind strukturelle Erreichbarkeit, keine
+  Kausal- oder Wahrheitsaussage.
+- **`verify_replay`-Reichweite:** prüft Event-Kontiguität,
+  Payload-Verträge, Aggregat-Lebenszyklen und Projektion-Gleichheit —
+  keine inhaltliche Wahrheit, keine externen Evidenz-Validität.
+- **Crash-Sicherheit:** getestet auf Prozess-Abbruch-Ebene mit
+  datei-basierter SQLite (WAL, `synchronous=FULL`). Keine Garantien für
+  OS-/Hardware-Ausfälle oder Power-Loss-Szenarien jenseits der
+  SQLite-Semantik.
+- **Unveränderliche Inhalte ohne Revisionsmodell:** Item-Content,
+  Item-Metadaten, Evidence-Inhalt und Evidence-Provenance sind nach
+  Erstellung unveränderlich (Schema erzwingt `content_revision = 1`). Ein
+  eigenständiges Revisionsmodell für Inhaltsänderungen existiert nicht.
+- **Keine Versionierungsgarantie für gespeicherte Legacy-Responses:** alte
+  Idempotency-Records ohne versionierten Wrapper sind lesbar
+  (`executed_at_sequence = None`), aber nicht erweiterbar.
+
+## 5. Regeln für Coding-Agents
+
+Verbindliche Arbeitsregeln:
+
+1. Untersuche Repository, relevante Implementierung und Tests, bevor du
+   etwas änderst. Verlasse dich nicht auf alte Dokumente oder Berichte.
+2. Respektiere die bestehende Architektur und öffentliche Schnittstellen.
+   Keine stillschweigenden Vertragsänderungen.
+3. Halte Änderungen klein und zielgerichtet. Keine nicht beauftragten
+   Features, keine Architekturumbauten, keine spekulativen Erweiterungen.
+4. Sichere bestehende Invarianten durch gezielte Tests ab — ergänze oder
+   schreibe Tests, wo sie fehlen.
+5. Schreibe oder erweitere Tests bevorzugt vor oder zusammen mit der
+   Implementierung (Red-Green-Refactor, wo praktikabel).
+6. Entferne oder schwäche keine Tests, nur damit eine Implementierung
+   grün wird. Ein erwarteter Negativpfad ist ein Feature.
+7. Teste Fehlerzustände und negative Pfade ausdrücklich: ungültige
+   Transitionen, veraltete Versionen, fehlende/unbekannte Evidence,
+   Cross-Task-Referenzen, Idempotency-Konflikte, fehlerhafte Payloads,
+   konkurrierende Requests.
+8. Erhalte Determinismus, Atomarität und Read-only-Garantien. Keine
+   versteckten Seiteneffekte, keine alternativen Mutationspfade, keine
+   direkten SQL- oder Connection-Zugriffe außerhalb der
+   `SQLiteStore`-Abstraktion. Fachliche Schreibentscheidungen werden
+   ausschließlich im Core getroffen.
+9. Lass externe Agenten/LLMs nicht direkt mit Core-Mutationen umgehen —
+   alle Agent-Zugriffe laufen über `AgentGateway` und den Request-Vertrag.
+10. Keine Performance-Optimierung ohne Messung (siehe `benchmarks/`) und
+    nachvollziehbare Begründung.
+11. Keine unnötigen Abhängigkeiten. Der Core hat bewusst keine
+    Drittanbieter-Abhängigkeiten (Standardbibliothek, Python 3.11+).
+12. Synchronisiere Dokumentation bei tatsächlichen Vertragsänderungen
+    (`README.md`, `docs/rsm-mcp-request-contract.md`,
+    `docs/rsm-agent-execution-architecture.md` und betroffene
+    Phasenspezifikationen). Historische Phase-Dokumente werden nicht
+    stillschweigend umgeschrieben.
+13. Übernimm keine historisch dokumentierten Garantien, die der aktuelle
+    Code nicht mehr oder noch nicht einlöst — prüfe immer den Ist-Stand.
+
+## 6. Test- und Verifikationspflichten
+
+Bei jeder Änderung ist zu prüfen:
+
+- **Gezielte Tests** für den geänderten Bereich (nächster Test-Lauf nach
+  der Änderung).
+- **Relevante Regressionstests** der benachbarten Funktionalität.
+- **Vollständige Suite** `python -m pytest tests/` — zuletzt verifizierter
+  Lauf: `1120 passed, 646 subtests` (Python 3.14) — soweit Umfang und
+  Umgebung es zulassen.
+  `benchmarks/test_datasets.py` (68 Tests) ist eine separate Suite für
+  Benchmark-Generatoren.
+- **`git diff --check`** auf das Ergebnis.
+- **Review des finalen Diffs** auf unbeabsichtigte Änderungen.
+- **Konsistenzprüfung** Dokumentation ↔ Implementierung bei
+  Vertragsänderungen.
+
+Berichtspflicht: Testergebnisse sind exakt so wiederzugeben, wie sie
+ausgeführt wurden. Ein Test, der nicht gelaufen ist, darf nicht als
+bestanden dargestellt werden. Teilverifikation ist als solche zu
+deklarieren, nicht als vollständiger Audit.
+
+## 7. Abschlussbericht
+
+Nach Abschluss eines Arbeitsschritts ist ein knapper, nachvollziehbarer
+Bericht zu liefern:
+
+1. Geänderte Dateien.
+2. Inhaltliche Änderungen.
+3. Ausgeführte Tests und tatsächliche Ergebnisse (inkl. Messwerten, wo
+   relevant).
+4. Nicht ausgeführte Prüfungen.
+5. Verbleibende Einschränkungen oder Unsicherheiten.
+6. Commit-Hash, falls ein Commit erstellt wurde.
+
+Ein Commit darf nur erstellt werden, wenn der konkrete Auftrag dies
+erlaubt oder ausdrücklich verlangt. Ohne Auftrag: keine Commits, kein
+Push.
+
+## 8. Referenzen
+
+- `README.md` — Projektüberblick, Anwendungsfälle, Fähigkeiten, Einstieg
+- `docs/rsm-agent-execution-architecture.md` — Gateway-, Idempotenz- und
+  Execute-Architektur
+- `docs/rsm-mcp-request-contract.md` — verbindlicher Request-/Response-
+  Vertrag für externe MCP-Nutzer (nicht Gegenstand dieser Datei)
+- `docs/rsm-mcp-execute-integration.md` — MCP-Adapter-Vertrag
+- `docs/rsm-phase-*-draft.md`, `docs/rsm-phase-*-final.md` —
+  Phasenspezifikationen (historisch, wo sie der aktuellen Implementierung
+  widersprechen, gilt der Code)
+- `benchmarks/README.md` — Performance-Mess-Harness
