@@ -1196,6 +1196,21 @@ class SubmitSemanticTests(AgentGatewayBase):
         self.assertEqual(result["context_freshness"], "CURRENT")
         self.assertEqual(self._check(result, "SNAPSHOT_FRESHNESS")["result"], "PASS")
 
+    def test_based_on_context_kind_equivalent_to_snapshot(self):
+        """CONTEXT wird wie SNAPSHOT behandelt: am Watermark CURRENT/PASS."""
+        item = self._item("i1")
+        seq = self.rsm.get_snapshot(self.task_id).task["last_event_seq"]
+        result = self.gw.submit_change_request(
+            self._change_request(
+                "TRANSITION_ITEM",
+                self._transition_fields(item),
+                based_on={"kind": "CONTEXT", "sequence": seq},
+            )
+        )
+        self.assertTrue(result["valid"], result)
+        self.assertEqual(result["context_freshness"], "CURRENT")
+        self.assertEqual(self._check(result, "SNAPSHOT_FRESHNESS")["result"], "PASS")
+
     def test_based_on_stale(self):
         item = self._item("i1")
         seq = self.rsm.get_snapshot(self.task_id).task["last_event_seq"]

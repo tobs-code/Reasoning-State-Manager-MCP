@@ -107,6 +107,41 @@ Used identically by `rsm_submit_change_request` and
 
 `based_on` is always interpreted relative to the watermark of `request.task_id`.
 
+### `based_on.kind` vs. `ContextRequest.kind` — not interchangeable
+
+These are **different fields in different contracts** with different value
+domains. Do not reuse values across them:
+
+- `ContextRequest.kind` (`rsm_get_context`, §3) selects the **reconstruction
+  mode** of the returned document: `CURRENT` returns the live projection,
+  `HISTORICAL` replays the event log as of `as_of_sequence`.
+- `ChangeRequest.based_on.kind` classifies the **provenance** of the context
+  the request was built on. It selects nothing and never changes which state
+  the request is validated against — validation always uses the task's
+  current watermark.
+
+`based_on.kind` semantics (as implemented in the freshness check):
+
+| `kind` | Meaning | `sequence == watermark` | `sequence < watermark` | `sequence > watermark` |
+|---|---|---|---|---|
+| `SNAPSHOT` | Basis is a current-state snapshot | `CURRENT` / check `PASS` | `STALE` / `NOT_VERIFIABLE` | `INVALID` / `FAIL` |
+| `CONTEXT` | Basis is a context document (typically paired with `context_id`) | `CURRENT` / check `PASS` | `STALE` / `NOT_VERIFIABLE` | `INVALID` / `FAIL` |
+| `HISTORICAL` | Basis is a point-in-time (historical) context | `HISTORICAL_BASIS` / `NOT_VERIFIABLE` | `STALE` / `NOT_VERIFIABLE` | `INVALID` / `FAIL` |
+
+Facts an agent must not get wrong:
+
+- `SNAPSHOT` and `CONTEXT` are treated **identically** by the gateway today;
+  the distinction is provenance labeling only, not different runtime behavior.
+- `kind` never changes the execute decision. At execute time any `based_on`
+  whose `sequence` equals the current watermark is accepted — including
+  `kind: "HISTORICAL"`; any other sequence yields `STALE_CONTEXT`.
+- `context_id` is optional for **every** kind, format-checked only
+  (`ctx:` prefix). It is purely declarative: the gateway cannot resolve it to
+  a stored document, so the `CONTEXT_REFERENCE` check is always
+  `NOT_VERIFIABLE` and it has no effect on execution.
+- No `kind`-specific field requirements exist and no kind/field combination
+  is rejected; `sequence` (int ≥ 1) and `kind` are the only required members.
+
 ## 5. Operations
 
 For every operation, `fields` must contain exactly the listed keys — required
@@ -405,7 +440,8 @@ structural consistency check (`APPROVED_CONSISTENT` — **not** authorization).
   state and commits through the deterministic core on success. Submit is not a
   prerequisite.
 - `based_on.sequence` must equal the task's current `last_event_seq` **at
-  execution time**, otherwise execute rejects with `STALE_CONTEXT`. On submit,
+  execution time**, otherwise execute rejects with `STALE_CONTEXT` — this
+  rule is `kind`-independent (see the `based_on.kind` table in §4). On submit,
   a stale sequence only downgrades freshness (`STALE` → `NOT_VERIFIABLE`, not
   `valid=false`); a sequence **greater** than the watermark is `INVALID` →
   `valid=false`.
