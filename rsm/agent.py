@@ -20,6 +20,7 @@ import json
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 from rsm.approval import validate_approved_proposal
@@ -198,6 +199,18 @@ _ID_FIELDS = {
 _RELATION_VALUES = {"SUPPORTS", "CONTRADICTS", "CONTEXT"}
 _CONTEXT_KINDS = {"CURRENT", "HISTORICAL"}
 _BASED_ON_KINDS = {"SNAPSHOT", "CONTEXT", "HISTORICAL"}
+
+# Handoff-Enum-Domänen (§5.5.1/§5.5.2 — identisch zu approval.py/models.py).
+_SNAPSHOT_SOURCES = {"projection", "event_log"}
+_PROPOSAL_BASES = {"CURRENT_SNAPSHOT", "HISTORICAL_CONTEXT"}
+_APPROVAL_SCOPES = {"SINGLE_PROPOSAL"}
+
+# Maximale JSON-Verschachtelungstiefe für alle Eingabepfade (§5.1).
+# Deckt jedes vertragsgemäße Dokument großzügig ab (Handoff ≈ 6 Ebenen,
+# freie Metadaten realistisch < 20) und bleibt weit unter dem
+# Interpreter-Recursionslimit, sodass alle rekursiven Helfer
+# (_plain, _scan_finite, canonical_json, JSON-Encoder) sicher bleiben.
+_MAX_NESTING_DEPTH = 100
 
 _CHANGE_REQUEST_FIELDS = {
     "schema_version",
@@ -524,10 +537,16 @@ class AgentGateway:
             if not core_ok:
                 handoff_state = "not_verifiable"
             else:
+                # §7.1 Schritt 5: Dokumente parsen und Felder-Konsistenz
+                # prüfen; Parse-Fehler sind RequestError und werden hier
+                # ausgewertet — nur wenn validate_change erfolgreich war.
+                proposal, approval = _parse_handoff_documents(
+                    handoff, req["fields"]
+                )
                 try:
                     validate_approved_proposal(
-                        approval=handoff["approval"],
-                        proposal=handoff["proposal"],
+                        approval=approval,
+                        proposal=proposal,
                         snapshot=snapshot,
                     )
                     handoff_state = "pass"
@@ -609,12 +628,17 @@ class AgentGateway:
                 raise RequestTooLarge("request exceeds max_request_bytes")
             parsed = _loads_strict(request)
         elif isinstance(request, Mapping):
+            # Vor der rekursiven _plain-Traversierung die Tiefe prüfen;
+            # zyklische oder zu tiefe Mapping-Eingaben werden so kontrolliert
+            # abgewiesen, bevor RecursionError entstehen kann.
+            _check_nesting_depth(request)
             parsed = _plain(request)
         else:
             raise _Reject(
                 "VALIDATION_ERROR", "request must be str, bytes or Mapping"
             )
 
+        _check_nesting_depth(parsed)
         _scan_finite(parsed)
         try:
             canonical = canonical_json(parsed)
@@ -733,7 +757,7 @@ class AgentGateway:
                 raise _Reject(
                     "VALIDATION_ERROR", "handoff is only valid for TRANSITION_ITEM"
                 )
-            handoff = self._validate_handoff(handoff_doc, checked_fields)
+            handoff = self._validate_handoff(handoff_doc)
 
         return {
             "schema_version": 1,
@@ -773,9 +797,13 @@ class AgentGateway:
             result["context_id"] = context_id
         return result
 
-    def _validate_handoff(
-        self, value: Any, fields: dict[str, Any]
-    ) -> dict[str, Any]:
+    def _validate_handoff(self, value: Any) -> dict[str, Any]:
+        """Strukturprüfung des handoff-Blocks (§7.1 Schritt 2).
+
+        Deckt nur die Block-Form ab (`object` mit `proposal`/`approval`-
+        Objekten). Die Dokument-Parse- und Konsistenzprüfung erfolgt in
+        Schritt 5 über ``_parse_handoff_documents``.
+        """
         if not isinstance(value, dict):
             raise _Reject("VALIDATION_ERROR", "handoff must be an object")
         _check_fields(value, _HANDOFF_FIELDS, "handoff")
@@ -785,16 +813,7 @@ class AgentGateway:
             raise _Reject(
                 "VALIDATION_ERROR", "handoff requires proposal and approval objects"
             )
-        proposal = _parse_proposal_document(proposal_doc)
-        approval = _parse_approval_document(approval_doc)
-        # Felder-Konsistenz zwischen ChangeRequest und Proposal (§5.4.2).
-        for name in ("item_id", "target_status", "expected_version"):
-            if fields.get(name) != getattr(proposal, name):
-                raise _Reject(
-                    "VALIDATION_ERROR",
-                    f"fields.{name} does not match the handoff proposal",
-                )
-        return {"proposal": proposal, "approval": approval}
+        return {"proposal": proposal_doc, "approval": approval_doc}
 
 
 # ---------------------------------------------------------------------------
@@ -1150,6 +1169,25 @@ def _context_event_entry(entry: ContextEvent) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _parse_handoff_documents(
+    handoff: dict[str, Any], fields: dict[str, Any]
+) -> tuple[ActionProposal, Approval]:
+    """§7.1 Schritt 5: Proposal/Approval parsen, Felder-Konsistenz (§5.4.2).
+
+    Wird nur aufgerufen, wenn ``validate_change`` erfolgreich war.
+    Parse- und Konsistenzverstöße sind ``RequestError`` (_Reject).
+    """
+    proposal = _parse_proposal_document(handoff["proposal"])
+    approval = _parse_approval_document(handoff["approval"])
+    for name in ("item_id", "target_status", "expected_version"):
+        if fields.get(name) != getattr(proposal, name):
+            raise _Reject(
+                "VALIDATION_ERROR",
+                f"fields.{name} does not match the handoff proposal",
+            )
+    return proposal, approval
+
+
 def _parse_proposal_document(doc: dict[str, Any]) -> ActionProposal:
     _check_fields(doc, _PROPOSAL_FIELDS, "proposal")
     for name in (
@@ -1165,6 +1203,22 @@ def _parse_proposal_document(doc: dict[str, Any]) -> ActionProposal:
         "approval_status",
     ):
         _require_str(doc, name)
+    # Enum-Domänen (§5.5.1) — werden an der Parsergrenze abgewiesen,
+    # nicht erst in validate_approved_proposal.
+    if doc["snapshot_source"] not in _SNAPSHOT_SOURCES:
+        raise _Reject("VALIDATION_ERROR", "proposal.snapshot_source is invalid")
+    if doc["operation"] != "TRANSITION_ITEM":
+        raise _Reject(
+            "VALIDATION_ERROR", "proposal.operation must be TRANSITION_ITEM"
+        )
+    if doc["target_status"] not in ItemStatus._value2member_map_:
+        raise _Reject("VALIDATION_ERROR", "proposal.target_status is invalid")
+    if doc["proposal_basis"] not in _PROPOSAL_BASES:
+        raise _Reject("VALIDATION_ERROR", "proposal.proposal_basis is invalid")
+    if doc["approval_status"] != "PENDING":
+        raise _Reject(
+            "VALIDATION_ERROR", "proposal.approval_status must be PENDING"
+        )
     for name in ("snapshot_sequence", "expected_version", "proposal_text_version"):
         value = _require_int(doc, name)
         if value < 1:
@@ -1249,6 +1303,19 @@ def _parse_approval_document(doc: dict[str, Any]) -> Approval:
     snapshot_sequence = _require_int(doc, "snapshot_sequence")
     if snapshot_sequence < 1:
         raise _Reject("VALIDATION_ERROR", "approval.snapshot_sequence must be >= 1")
+    # Enum-/Format-Domänen (§5.5.2) — Parsergrenze statt Approval-Check.
+    if doc["scope"] not in _APPROVAL_SCOPES:
+        raise _Reject("VALIDATION_ERROR", "approval.scope is invalid")
+    if not doc["approved_by"].strip():
+        raise _Reject("VALIDATION_ERROR", "approval.approved_by must be non-empty")
+    if not doc["approved_at"].strip():
+        raise _Reject("VALIDATION_ERROR", "approval.approved_at must be non-empty")
+    try:
+        datetime.fromisoformat(doc["approved_at"])
+    except ValueError as exc:
+        raise _Reject(
+            "VALIDATION_ERROR", "approval.approved_at is not ISO-8601"
+        ) from exc
     return Approval(
         approval_id=doc["approval_id"],
         proposal_id=doc["proposal_id"],
@@ -1288,6 +1355,14 @@ def _loads_strict(text: str) -> Any:
         )
     except json.JSONDecodeError as exc:
         raise _Reject("VALIDATION_ERROR", "request is not valid JSON") from exc
+    except RecursionError as exc:
+        # Der JSON-Parser rekursiert über die Eingabeschachtelung; ein
+        # RecursionError kann hier nur aus der Eingabietiefe stammen und
+        # wird daher als kontrollierter Eingabefehler abgebildet — nicht
+        # als interner Fehler.
+        raise _Reject(
+            "VALIDATION_ERROR", "request exceeds max nesting depth"
+        ) from exc
 
 
 def _plain(value: Any) -> Any:
@@ -1297,6 +1372,25 @@ def _plain(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_plain(item) for item in value]
     return value
+
+
+def _check_nesting_depth(value: Any) -> None:
+    """Iterative Tiefenbegrenzung (§5.1, A-4) — läuft vor jeder rekursiven
+    Verarbeitung. Root-Knoten = Tiefe 1; jedes Kind +1. Deckt Mapping,
+    list und tuple ab (die einzigen Container, die ``_plain`` expandiert).
+    """
+    stack = [(value, 1)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > _MAX_NESTING_DEPTH:
+            raise _Reject(
+                "VALIDATION_ERROR",
+                f"request exceeds max nesting depth {_MAX_NESTING_DEPTH}",
+            )
+        if isinstance(node, Mapping):
+            stack.extend((item, depth + 1) for item in node.values())
+        elif isinstance(node, (list, tuple)):
+            stack.extend((item, depth + 1) for item in node)
 
 
 def _scan_finite(value: Any, path: str = "$") -> None:

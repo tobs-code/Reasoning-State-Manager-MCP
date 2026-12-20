@@ -1357,11 +1357,183 @@ class HandoffTests(AgentGatewayBase):
 
     def test_fields_proposal_mismatch_rejected(self):
         item = self._item("i1")
+        other = self._item("i2")
         doc, _, _ = self._handoff_request(item)
-        doc["fields"]["target_status"] = "REJECTED"
+        # fields.item_id weicht vom Proposal ab; die Kernvalidierung läuft
+        # auf item2 erfolgreich, die Konsistenzprüfung in Schritt 5
+        # (§7.1) lehnt den Request ab.
+        doc["fields"] = self._transition_fields(
+            other,
+            expected_version=other["version"],
+            target_status="UNDER_REVIEW",
+        )
         result = self.gw.submit_change_request(doc)
         self.assertEqual(result["ok"], False)
         self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+
+    def test_task_not_found_precedes_valid_handoff(self):
+        """A-2: Snapshot-Beschaffung (Schritt 3) hat Vorrang vor der
+        Handoff-Prüfung (Schritt 5) — gültiger Handoff ändert daran
+        nichts."""
+        item = self._item("i1")
+        doc, _, _ = self._handoff_request(item)
+        doc["task_id"] = "missing-task"
+        result = self.gw.submit_change_request(doc)
+        self.assertEqual(result["error"]["code"], "TASK_NOT_FOUND")
+
+    def test_task_not_found_precedes_invalid_handoff(self):
+        """A-2: TASK_NOT_FOUND hat Vorrang vor Handoff-Parsefehlern."""
+        item = self._item("i1")
+        doc, _, _ = self._handoff_request(item)
+        doc["handoff"]["proposal"]["operation"] = "BOGUS"
+        doc["task_id"] = "missing-task"
+        result = self.gw.submit_change_request(doc)
+        self.assertEqual(result["error"]["code"], "TASK_NOT_FOUND")
+
+    def test_core_failure_returns_result_despite_malformed_handoff(self):
+        """A-2: Bei Core-FAIL läuft Schritt 5 nicht; das valid=false-
+        Ergebnis hat Vorrang vor späten Handoff-Parsefehlern
+        (HANDOFF = NOT_VERIFIABLE, handoff_result = null)."""
+        item = self._item("i1")
+        doc, _, _ = self._handoff_request(item)
+        # Pflichtfeld entfernen → Proposal-Parse würde fehlschlagen.
+        del doc["handoff"]["proposal"]["operation"]
+        # Kernvalidierung zum Scheitern bringen (Version-Konflikt).
+        self.rsm.apply_transition(
+            idempotency_key="t-y",
+            item_id=item["item_id"],
+            expected_version=item["version"],
+            target_status="UNDER_REVIEW",
+            reason="manual",
+        )
+        result = self.gw.submit_change_request(doc)
+        self.assertFalse(result["valid"])
+        self.assertIsNone(result["handoff_result"])
+        self.assertEqual(
+            self._check(result, "HANDOFF")["result"], "NOT_VERIFIABLE"
+        )
+
+    def test_proposal_enum_domains_rejected_at_parser(self):
+        """A-5: Ungültige Proposal-Enum-Domänen werden an der Parsergrenze
+        als RequestError abgewiesen, nicht als HANDOFF-Check-FAIL."""
+        item = self._item("i1")
+        cases = [
+            ("snapshot_source", "bogus", "snapshot_source"),
+            ("operation", "ADD_ITEM", "operation"),
+            ("target_status", "NOPE", "target_status"),
+            ("proposal_basis", "BOGUS", "proposal_basis"),
+            ("approval_status", "APPROVED", "approval_status"),
+        ]
+        for field, bad, needle in cases:
+            with self.subTest(field=field):
+                doc, _, _ = self._handoff_request(item)
+                doc["handoff"]["proposal"][field] = bad
+                result = self.gw.submit_change_request(doc)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+                self.assertNotIn("checks", result)
+                self.assertIn(needle, result["error"]["message"])
+
+    def test_approval_domains_rejected_at_parser(self):
+        """A-5: Ungültige Approval-Domänen (scope, approved_by,
+        approved_at) werden an der Parsergrenze abgewiesen."""
+        item = self._item("i1")
+        cases = [
+            ("scope", "BOGUS", "scope"),
+            ("approved_by", "   ", "approved_by"),
+            ("approved_by", "", "approved_by"),
+            ("approved_at", "not-a-date", "approved_at"),
+            ("approved_at", "", "approved_at"),
+        ]
+        for field, bad, needle in cases:
+            with self.subTest(field=field, bad=bad):
+                doc, _, _ = self._handoff_request(item)
+                doc["handoff"]["approval"][field] = bad
+                result = self.gw.submit_change_request(doc)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+                self.assertNotIn("checks", result)
+                self.assertIn(needle, result["error"]["message"])
+
+    def test_domain_valid_value_rejected_by_approval_not_parser(self):
+        """A-5: proposal_basis='HISTORICAL_CONTEXT' ist eine gültige
+        Domäne → Parser akzeptiert; die fachliche Ablehnung kommt von
+        validate_approved_proposal (HANDOFF FAIL, kein RequestError)."""
+        item = self._item("i1")
+        snapshot = self.rsm.get_snapshot(self.task_id)
+        rule = SupportingRule(
+            policy_id="p-x",
+            policy_version=1,
+            rule_id="r-x",
+            rule_version=1,
+            outcome="REVIEW_SUGGESTED",
+            priority=None,
+        )
+        partial = ActionProposal(
+            proposal_id="",
+            proposal_fingerprint="",
+            task_id=self.task_id,
+            snapshot_source="projection",
+            snapshot_sequence=snapshot.task["last_event_seq"],
+            supporting_rules=(rule,),
+            operation="TRANSITION_ITEM",
+            item_id=item["item_id"],
+            target_status="UNDER_REVIEW",
+            expected_version=item["version"],
+            requires_evidence=False,
+            requires_reason=True,
+            preconditions=(),
+            limitations=(),
+            explanation="agent claim",
+            proposal_basis="HISTORICAL_CONTEXT",
+            proposal_text_version=1,
+        )
+        proposal = _finalize_proposal(
+            {f.name: getattr(partial, f.name) for f in fields(partial)
+             if f.name not in ("proposal_id", "proposal_fingerprint", "approval_status")}
+        )
+        approval = Approval(
+            approval_id=_approval_id(proposal.proposal_fingerprint, "reviewer-1"),
+            proposal_id=proposal.proposal_id,
+            proposal_fingerprint=proposal.proposal_fingerprint,
+            task_id=proposal.task_id,
+            snapshot_sequence=proposal.snapshot_sequence,
+            approved_by="reviewer-1",
+            approved_at="2026-12-20T10:00:00+00:00",
+            scope="SINGLE_PROPOSAL",
+        )
+        result = self.gw.submit_change_request(
+            self._change_request(
+                "TRANSITION_ITEM",
+                self._transition_fields(
+                    item,
+                    expected_version=proposal.expected_version,
+                    target_status=proposal.target_status,
+                ),
+                handoff={
+                    "proposal": self._proposal_doc(proposal),
+                    "approval": self._approval_doc(approval),
+                },
+            )
+        )
+        self.assertFalse(result["valid"])
+        self.assertEqual(result["handoff_result"], "REJECTED")
+        check = self._check(result, "HANDOFF")
+        self.assertEqual(check["result"], "FAIL")
+        self.assertEqual(check["error_code"], "VALIDATION_ERROR")
+
+    def test_handoff_subtree_depth_rejected(self):
+        """A-4: Die Tiefenbegrenzung gilt auch für Handoff-Teildokumente."""
+        item = self._item("i1")
+        doc, _, _ = self._handoff_request(item)
+        nested: dict = {}
+        for _ in range(150):
+            nested = {"a": nested}
+        doc["handoff"]["proposal"]["explanation"] = nested
+        result = self.gw.submit_change_request(doc)
+        self.assertEqual(result["ok"], False)
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+        self.assertIn("nesting depth", result["error"]["message"])
 
     def test_handoff_rejected_for_non_transition(self):
         result = self.gw.submit_change_request(
@@ -1417,6 +1589,80 @@ class HandoffTests(AgentGatewayBase):
         self.assertEqual(
             result["evaluated_at_sequence"], proposal.snapshot_sequence
         )
+
+
+# ===========================================================================
+# A-4 — Begrenzung der JSON-Verschachtelungstiefe (_MAX_NESTING_DEPTH = 100)
+# ===========================================================================
+
+
+class NestingDepthTests(AgentGatewayBase):
+    """Übermäßig tiefe Eingaben werden als VALIDATION_ERROR abgewiesen,
+    niemals als INTERNAL_ERROR."""
+
+    @staticmethod
+    def _nested(depth: int) -> dict:
+        node: dict = {}
+        for _ in range(depth):
+            node = {"a": node}
+        return node
+
+    def _deep_request(self, depth: int) -> dict:
+        # Pfad root(1) → fields(2) → metadata(3) → _nested(depth):
+        # maximaler Knoten bei Tiefe 3 + depth → Grenze bei depth = 97.
+        return self._change_request(
+            "ADD_ITEM",
+            self._add_item_fields(metadata=self._nested(depth)),
+        )
+
+    def test_mapping_at_max_depth_accepted(self):
+        result = self.gw.submit_change_request(self._deep_request(97))
+        self.assertTrue(result["valid"], result)
+
+    def test_mapping_beyond_max_depth_rejected(self):
+        result = self.gw.submit_change_request(self._deep_request(98))
+        self.assertEqual(result["ok"], False)
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+        self.assertIn("nesting depth", result["error"]["message"])
+
+    def test_str_and_bytes_beyond_depth_rejected(self):
+        doc = json.dumps(self._deep_request(150))
+        for payload in (doc, doc.encode("utf-8")):
+            with self.subTest(kind=type(payload).__name__):
+                result = self.gw.submit_change_request(payload)
+                self.assertEqual(result["ok"], False)
+                self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+                self.assertIn("nesting depth", result["error"]["message"])
+
+    def test_extreme_depth_json_string_rejected_not_internal(self):
+        # ~5000 Ebenen: json.loads selbst kann RecursionError werfen —
+        # auch das muss als VALIDATION_ERROR erscheinen.
+        text = '{"a":' * 5000 + "1" + "}" * 5000
+        result = self.gw.submit_change_request(text)
+        self.assertEqual(result["ok"], False)
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+        self.assertIn("nesting depth", result["error"]["message"])
+
+    def test_cyclic_mapping_rejected_not_internal(self):
+        doc = {"schema_version": 1}
+        doc["self"] = doc
+        result = self.gw.submit_change_request(doc)
+        self.assertEqual(result["ok"], False)
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+        self.assertIn("nesting depth", result["error"]["message"])
+
+    def test_real_internal_error_still_internal(self):
+        """Echte interne Fehler bleiben INTERNAL_ERROR — die Tiefen-
+        begrenzung tarnt keine Programmierfehler."""
+        import rsm.agent as agent_module
+
+        request = self._change_request("ADD_ITEM", self._add_item_fields())
+        with patch.object(
+            agent_module, "_scan_finite", side_effect=RuntimeError("boom")
+        ):
+            result = self.gw.submit_change_request(request)
+        self.assertEqual(result["error"]["code"], "INTERNAL_ERROR")
+        self.assertIs(result["error"]["details"]["internal"], True)
 
 
 # ===========================================================================
