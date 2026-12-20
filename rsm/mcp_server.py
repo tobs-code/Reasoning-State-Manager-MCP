@@ -115,20 +115,39 @@ def build_server(
     def rsm_submit_change_request(request: str) -> dict:
         """Validates a proposed change request without executing it.
 
-        Optional preflight step: `request` is a JSON-serialized
-        ChangeRequest document — a single JSON object; duplicate keys,
-        NaN/Infinity, and non-object roots are rejected. The response
-        is a validation report with a check matrix, context freshness,
-        and handoff consistency — or a structured RequestError document.
-        `valid=true` means the request passed gateway validation at the
-        evaluated watermark only; it is not an approval, not a
+        `request` is a JSON-serialized ChangeRequest document — a single
+        JSON object with `schema_version` (must be 1), `operation`,
+        `task_id`, `actor`, and `fields`, plus optional `based_on`,
+        `handoff`, and `idempotency_key`. Supported operations:
+        ADD_ITEM, ADD_EVIDENCE, LINK_EVIDENCE, CREATE_RELATIONSHIP,
+        CHANGE_RELATIONSHIP, REVOKE_RELATIONSHIP, TRANSITION_ITEM.
+        Per-operation `fields` (required and optional keys, types, enums):
+        ADD_ITEM{task_id,item_type,content[,metadata]};
+        ADD_EVIDENCE{task_id,kind,content[,locator,provenance,metadata]};
+        LINK_EVIDENCE{item_id,evidence_id,relation[,created_by]};
+        CREATE_RELATIONSHIP{source_item_id,target_item_id,relation_type,reason};
+        CHANGE_RELATIONSHIP{relationship_id,expected_version,relation_type,reason};
+        REVOKE_RELATIONSHIP{relationship_id,expected_version,reason};
+        TRANSITION_ITEM{item_id,expected_version,target_status,reason[,evidence_refs]}.
+        Enum domains: item_type=FACT/HYPOTHESIS/DECISION/CONSTRAINT/OPEN;
+        relation=SUPPORTS/CONTRADICTS/CONTEXT;
+        relation_type=RELATES_TO/DEPENDS_ON/REQUIRES/CONTRADICTS;
+        target_status=ACTIVE/UNDER_REVIEW/CONFIRMED/REJECTED/INVALIDATED/RESOLVED.
+        Full contract with examples: docs/rsm-mcp-request-contract.md.
+        Duplicate keys, NaN/Infinity, and non-object roots are rejected.
+
+        The response is a validation report with a check matrix, context
+        freshness, and handoff consistency — or a structured RequestError
+        document. `valid=true` means the request passed gateway validation
+        at the evaluated watermark only; it is not an approval, not a
         reservation, and not an execution.
 
         Read-only: no mutation, no events, no idempotency records. This
-        tool is not a prerequisite for execute — `rsm_execute_change_request`
-        performs its own current validation. Approval consistency
-        (`APPROVED_CONSISTENT`) is structural consistency of the supplied
-        documents, not authentication or authorization.
+        tool is not a prerequisite for execute —
+        `rsm_execute_change_request` accepts the same ChangeRequest
+        structure and performs its own current validation. Approval
+        consistency (`APPROVED_CONSISTENT`) is structural consistency of
+        the supplied documents, not authentication or authorization.
         """
         return gateway.submit_change_request(request)
 
@@ -136,12 +155,19 @@ def build_server(
     def rsm_execute_change_request(request: str) -> dict:
         """Authoritatively executes a change request against current state.
 
-        `request` is a JSON-serialized ChangeRequest document — a single
-        JSON object; duplicate keys, NaN/Infinity, and non-object roots
-        are rejected. The call re-validates against the live state and,
-        on success, performs the mutation through the deterministic core
-        — this can cause persistent state changes. Submit is not a
-        prerequisite; validation happens here regardless.
+        `request` is a JSON-serialized ChangeRequest document — the same
+        structure accepted by `rsm_submit_change_request`: a single JSON
+        object with `schema_version` (must be 1), `operation`, `task_id`,
+        `actor`, and `fields`, plus optional `based_on`, `handoff`, and
+        `idempotency_key`. Supported operations: ADD_ITEM, ADD_EVIDENCE,
+        LINK_EVIDENCE, CREATE_RELATIONSHIP, CHANGE_RELATIONSHIP,
+        REVOKE_RELATIONSHIP, TRANSITION_ITEM. Per-operation `fields`
+        contracts and examples: docs/rsm-mcp-request-contract.md.
+        Duplicate keys, NaN/Infinity, and non-object roots are rejected.
+        The call re-validates against the live state and, on success,
+        performs the mutation through the deterministic core — this can
+        cause persistent state changes. Submit is not a prerequisite;
+        validation happens here regardless.
 
         The response is an execute envelope: `executed`, `replayed`,
         `result`, `evaluated_at_sequence`, `executed_at_sequence`,

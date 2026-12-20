@@ -337,7 +337,11 @@ shown here remains supported.
 
 Every tool takes a single `request` argument: a JSON-serialized request
 document (duplicate keys, `NaN`/`Infinity`, and non-object roots are
-rejected). Domain rejections such as `VALIDATION_ERROR`, `STALE_CONTEXT`,
+rejected). The full request contract — envelope fields, per-operation
+`fields` tables, JSON examples, idempotency, `based_on`, and error codes —
+is documented in
+[docs/rsm-mcp-request-contract.md](docs/rsm-mcp-request-contract.md).
+Domain rejections such as `VALIDATION_ERROR`, `STALE_CONTEXT`,
 `IDEMPOTENCY_CONFLICT`, and `COMMIT_OUTCOME_UNKNOWN` are returned as
 structured data inside the response envelope — not as transport errors.
 
@@ -398,6 +402,8 @@ justified requirement.
   — step-by-step implementation record, audits, and deviations
 - [MCP Execute Integration](docs/rsm-mcp-execute-integration.md) — MCP adapter
   contract and verification notes
+- [MCP Request Contract](docs/rsm-mcp-request-contract.md) — authoritative
+  request schemas and JSON examples for all four MCP tools
 - `AGENTS.MD` — binding architecture principles and working rules for
   contributors/agents
 - `docs/rsm-phase-*-draft.md`, `docs/rsm-phase-*-final.md` — historical phase

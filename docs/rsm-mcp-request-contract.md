@@ -1,0 +1,462 @@
+# RSM MCP Request Contract
+
+**Authoritative wire contract for the four MCP tools.** This document describes
+exactly what an MCP client must send so that requests are accepted without
+trial-and-error probing of validation errors. It was verified against the
+implementation (`rsm/agent.py`, `rsm/core.py`, `rsm/models.py`,
+`rsm/transitions.py`, `rsm/mcp_server.py`); where this document and the code
+disagree, the code is authoritative and this document must be corrected.
+
+The design rationale lives in `docs/rsm-phase-8-draft.md` (§5) and
+`docs/rsm-agent-execution-architecture.md`; this file is the operational
+reference for request construction.
+
+## 1. Transport rules (all tools)
+
+- Every tool takes exactly one argument: `request`, a **string** containing a
+  serialized JSON object. The MCP adapter passes the string to the gateway
+  unchanged; it performs no interpretation of its own.
+- The JSON root must be an object. Duplicate object keys, `NaN`/`Infinity`/
+  `-Infinity` literals, invalid UTF-8, and non-object roots are rejected with
+  `VALIDATION_ERROR`.
+- JSON `null` for an **optional** field is equivalent to omitting the field.
+  `null` for a **required** field counts as missing.
+- Unknown fields at any level are rejected with `UNKNOWN_FIELD` — there is no
+  "ignore unknown" mode.
+- `schema_version` must be the JSON integer `1` (a boolean or float is
+  rejected). Any other value yields `UNSUPPORTED_SCHEMA_VERSION`.
+- Booleans are not integers; `expected_version: true` is rejected.
+- Limits (defaults): request ≤ 1 MiB (raw and canonical), nesting depth ≤ 100,
+  `actor` ≤ 128 chars, `reason` ≤ 2000 chars (after stripping), `content` ≤
+  262144 chars (after stripping), `metadata`/`provenance` ≤ 64 KiB canonical
+  JSON, `evidence_refs` ≤ 100 entries.
+- IDs are compared exactly and are **not** stripped; they must be non-empty
+  strings.
+
+## 2. `rsm_create_task` — CreateTaskRequest
+
+Creates the task container. This is **not** a ChangeRequest operation.
+
+| Field | Required | Type | Constraints | Description |
+|---|---|---|---|---|
+| `schema_version` | yes | int | must be `1` | Contract version |
+| `title` | yes | str | non-empty after strip | Task title |
+| `idempotency_key` | no | str | non-empty | Replay key; see §8 |
+
+No other fields are allowed.
+
+```json
+{"schema_version": 1, "title": "Investigate agent reliability", "idempotency_key": "task-001"}
+```
+
+Response: an execute envelope (`executed`, `replayed`, `result`,
+`executed_at_sequence`, `request_hash`, `operation: "CREATE_TASK"`,
+`idempotency_key`, `validation`, `error`). `result.task_id` is needed by every
+subsequent call. Idempotency scope is `(create_task, idempotency_key)`; without
+an explicit key a deterministic `agent:`-derived key is used, so retrying the
+identical request replays the stored result.
+
+## 3. `rsm_get_context` — ContextRequest
+
+Read-only state inspection. Never mutates, writes no events, records no
+idempotency entries.
+
+| Field | Required | Type | Constraints | Description |
+|---|---|---|---|---|
+| `schema_version` | yes | int | must be `1` | Contract version |
+| `kind` | yes | str | `"CURRENT"` or `"HISTORICAL"` | Snapshot kind |
+| `task_id` | yes | str | non-empty | Task to inspect |
+| `as_of_sequence` | conditional | int | ≥ 1; required iff `kind="HISTORICAL"`, forbidden for `CURRENT` | Point-in-time sequence |
+| `include_events` | no | bool | default `false`; `CURRENT` only | Include event history |
+| `event_after_sequence` | no | int | ≥ 0; requires `include_events` | Event cursor |
+| `event_limit` | no | int | ≥ 1; requires `include_events` | Max events returned |
+
+```json
+{"schema_version": 1, "kind": "CURRENT", "task_id": "<task_id>"}
+```
+
+The response contains `snapshot_sequence` and `issued_at_sequence` watermarks.
+For `CURRENT` both equal the task's current `last_event_seq`; for `HISTORICAL`,
+`snapshot_sequence` is the as-of sequence and `issued_at_sequence` the
+watermark at issuance. The `context_id` (`"ctx:<sha256>"`) is a declarative
+content identifier — the server cannot resolve it back to a document.
+
+## 4. ChangeRequest — shared envelope
+
+Used identically by `rsm_submit_change_request` and
+`rsm_execute_change_request`.
+
+| Field | Required | Type | Constraints | Description |
+|---|---|---|---|---|
+| `schema_version` | yes | int | must be `1` | Contract version |
+| `operation` | yes | str | one of the 7 operations in §5 | Operation selector |
+| `task_id` | yes | str | non-empty | Declared task; all referenced objects must belong to it |
+| `actor` | yes | str | non-empty after strip; raw length ≤ 128 | Caller-declared identity; mapped to core `actor`/`created_by` only for relationship operations and `LINK_EVIDENCE` (see §5 notes) |
+| `fields` | yes | object | per-operation contract in §5 | Operation payload |
+| `based_on` | no | object | see below | Declared context basis |
+| `handoff` | no | object | only for `TRANSITION_ITEM`; see §6 | Proposal/approval consistency check |
+| `idempotency_key` | no | str | non-empty | Replay key; see §8 |
+
+`based_on` object:
+
+| Field | Required | Type | Constraints |
+|---|---|---|---|
+| `kind` | yes | str | `"SNAPSHOT"`, `"CONTEXT"`, or `"HISTORICAL"` |
+| `sequence` | yes | int | ≥ 1 |
+| `context_id` | no | str | must start with `"ctx:"` and be longer than 4 chars; declarative only, content is `NOT_VERIFIABLE` |
+
+`based_on` is always interpreted relative to the watermark of `request.task_id`.
+
+## 5. Operations
+
+For every operation, `fields` must contain exactly the listed keys — required
+fields plus optional fields; anything else is `UNKNOWN_FIELD`. Server-generated
+values (`item_id`, `evidence_id`, `relationship_id`, `content_hash`,
+`version`, timestamps) must **not** be supplied.
+
+Common value domains:
+
+- `item_type`: `FACT`, `HYPOTHESIS`, `DECISION`, `CONSTRAINT`, `OPEN`
+- `target_status`: `ACTIVE`, `UNDER_REVIEW`, `CONFIRMED`, `REJECTED`,
+  `INVALIDATED`, `RESOLVED`
+- `relation` (LINK_EVIDENCE): `SUPPORTS`, `CONTRADICTS`, `CONTEXT`
+- `relation_type`: `RELATES_TO`, `DEPENDS_ON`, `REQUIRES`, `CONTRADICTS`
+- Enum matching is exact (uppercase); lowercase variants are rejected.
+
+Enum values are case-sensitive at the gateway. `relation_type`/`relation`
+semantics: `RELATES_TO` and `CONTRADICTS` are symmetric (endpoints are stored
+in canonical sorted order); `DEPENDS_ON` and `REQUIRES` are directed.
+
+### 5.1 `ADD_ITEM`
+
+| Field | Required | Type | Constraints |
+|---|---|---|---|
+| `task_id` | yes | str | must equal `request.task_id` |
+| `item_type` | yes | str | enum above |
+| `content` | yes | str | non-empty after strip, ≤ 262144 chars |
+| `metadata` | no | object | JSON object, ≤ 64 KiB canonical |
+
+Preconditions: task must exist (`TASK_NOT_FOUND` otherwise). Effect: new item
+with server-generated `item_id`, `status="ACTIVE"`, `version=1`,
+`content_revision=1`.
+
+```json
+{
+  "schema_version": 1,
+  "operation": "ADD_ITEM",
+  "task_id": "<task_id>",
+  "actor": "agent-1",
+  "fields": {
+    "task_id": "<task_id>",
+    "item_type": "HYPOTHESIS",
+    "content": "The agent stays within its tool-call budget under load.",
+    "metadata": {"source": "acceptance-test"}
+  },
+  "idempotency_key": "add-item-001"
+}
+```
+
+### 5.2 `ADD_EVIDENCE`
+
+| Field | Required | Type | Constraints |
+|---|---|---|---|
+| `task_id` | yes | str | must equal `request.task_id` |
+| `kind` | yes | str | non-empty after strip; free-form (e.g. `"doc"`, `"log"`, `"measurement"`) |
+| `content` | yes | str | non-empty after strip, ≤ 262144 chars |
+| `locator` | no | str or null | optional pointer (URL, path, section) |
+| `provenance` | no | object | JSON object, ≤ 64 KiB canonical; default `{}` |
+| `metadata` | no | object | JSON object, ≤ 64 KiB canonical; default `{}` |
+
+Preconditions: task must exist. Effect: new evidence with server-generated
+`evidence_id` and a computed `content_hash` (SHA-256 of `content`). Evidence
+attachment alone never confirms an item.
+
+```json
+{
+  "schema_version": 1,
+  "operation": "ADD_EVIDENCE",
+  "task_id": "<task_id>",
+  "actor": "agent-1",
+  "fields": {
+    "task_id": "<task_id>",
+    "kind": "measurement",
+    "content": "Run 42 of the failure-injection suite completed with 0 errors.",
+    "locator": "bench/results/run-42.json",
+    "provenance": {"instrument": "failure-injection-harness"}
+  },
+  "idempotency_key": "add-evidence-001"
+}
+```
+
+### 5.3 `LINK_EVIDENCE`
+
+| Field | Required | Type | Constraints |
+|---|---|---|---|
+| `item_id` | yes | str | non-empty; must exist in `request.task_id` |
+| `evidence_id` | yes | str | non-empty; must exist in `request.task_id` |
+| `relation` | yes | str | `SUPPORTS`, `CONTRADICTS`, or `CONTEXT` |
+| `created_by` | no | str | non-empty; defaults to `request.actor` |
+
+Preconditions: item and evidence must exist within the declared task; no
+duplicate `(item_id, evidence_id, relation)` link (`DUPLICATE_RELATION`).
+Requires setup: an `ADD_ITEM` and an `ADD_EVIDENCE` executed first.
+
+```json
+{
+  "schema_version": 1,
+  "operation": "LINK_EVIDENCE",
+  "task_id": "<task_id>",
+  "actor": "agent-1",
+  "fields": {
+    "item_id": "<item_id>",
+    "evidence_id": "<evidence_id>",
+    "relation": "SUPPORTS"
+  },
+  "idempotency_key": "link-001"
+}
+```
+
+### 5.4 `CREATE_RELATIONSHIP`
+
+| Field | Required | Type | Constraints |
+|---|---|---|---|
+| `source_item_id` | yes | str | non-empty; item in `request.task_id` |
+| `target_item_id` | yes | str | non-empty; item in `request.task_id`; must differ from `source_item_id` |
+| `relation_type` | yes | str | `RELATES_TO`, `DEPENDS_ON`, `REQUIRES`, `CONTRADICTS` |
+| `reason` | yes | str | non-empty after strip, ≤ 2000 chars |
+
+`actor` is **not** a `fields` entry — the gateway injects `request.actor` into
+the core call automatically (it becomes `relationship.created_by` and the
+event `actor`). Requires two existing items in the task. Preconditions: both
+items exist in the task; no self-relationship; no duplicate ACTIVE
+relationship with the same canonical endpoints and type
+(`DUPLICATE_RELATIONSHIP`).
+
+```json
+{
+  "schema_version": 1,
+  "operation": "CREATE_RELATIONSHIP",
+  "task_id": "<task_id>",
+  "actor": "agent-1",
+  "fields": {
+    "source_item_id": "<item_id_a>",
+    "target_item_id": "<item_id_b>",
+    "relation_type": "DEPENDS_ON",
+    "reason": "The reliability claim depends on the benchmark harness."
+  },
+  "idempotency_key": "rel-001"
+}
+```
+
+### 5.5 `CHANGE_RELATIONSHIP`
+
+| Field | Required | Type | Constraints |
+|---|---|---|---|
+| `relationship_id` | yes | str | non-empty; must exist in `request.task_id` |
+| `expected_version` | yes | int | ≥ 1; must equal current `relationship_version` |
+| `relation_type` | yes | str | same enum as CREATE_RELATIONSHIP |
+| `reason` | yes | str | non-empty after strip, ≤ 2000 chars |
+
+`actor` is injected from `request.actor` as above. Preconditions: relationship
+exists in the task; status is `ACTIVE` (revoked relationships cannot change);
+`relationship_version == expected_version` (`VERSION_CONFLICT` otherwise); the
+direction class may not change — symmetric (`RELATES_TO`, `CONTRADICTS`) and
+directed (`DEPENDS_ON`, `REQUIRES`) types are not interchangeable
+(`INVALID_RELATIONSHIP_CHANGE`); the new type must not duplicate another
+ACTIVE relationship (`DUPLICATE_RELATIONSHIP`). On success
+`relationship_version` increments by 1.
+
+```json
+{
+  "schema_version": 1,
+  "operation": "CHANGE_RELATIONSHIP",
+  "task_id": "<task_id>",
+  "actor": "agent-1",
+  "fields": {
+    "relationship_id": "<relationship_id>",
+    "expected_version": 1,
+    "relation_type": "REQUIRES",
+    "reason": "DEPENDENCY refined to a hard requirement after review."
+  },
+  "idempotency_key": "rel-change-001"
+}
+```
+
+### 5.6 `REVOKE_RELATIONSHIP`
+
+| Field | Required | Type | Constraints |
+|---|---|---|---|
+| `relationship_id` | yes | str | non-empty; must exist in `request.task_id` |
+| `expected_version` | yes | int | ≥ 1; must equal current `relationship_version` |
+| `reason` | yes | str | non-empty after strip, ≤ 2000 chars |
+
+`actor` is injected from `request.actor`. Preconditions: relationship exists,
+`relationship_version == expected_version`, status `ACTIVE`. Revocation sets
+`status="REVOKED"`, increments `relationship_version`, and records
+`revoked_at`/`revoked_reason`. A revoked relationship cannot be changed or
+revoked again.
+
+```json
+{
+  "schema_version": 1,
+  "operation": "REVOKE_RELATIONSHIP",
+  "task_id": "<task_id>",
+  "actor": "agent-1",
+  "fields": {
+    "relationship_id": "<relationship_id>",
+    "expected_version": 2,
+    "reason": "Relationship no longer holds after the benchmark was replaced."
+  },
+  "idempotency_key": "rel-revoke-001"
+}
+```
+
+### 5.7 `TRANSITION_ITEM`
+
+| Field | Required | Type | Constraints |
+|---|---|---|---|
+| `item_id` | yes | str | non-empty; must exist in `request.task_id` |
+| `expected_version` | yes | int | ≥ 1; must equal current item `version` |
+| `target_status` | yes | str | `ItemStatus` enum above |
+| `reason` | yes | str | non-empty after strip, ≤ 2000 chars |
+| `evidence_refs` | no | list of str | each non-empty, ≤ 100 entries, no duplicates; every ref must be evidence in `request.task_id` |
+
+`actor` is **not** propagated into the event (request metadata only). Every
+newly created item starts with `status="ACTIVE"`, `version=1` — transition
+requests must therefore use `expected_version: 1` for a first transition.
+
+Allowed transitions depend on `item_type` (see `rsm/transitions.py`):
+
+| `item_type` | Allowed transitions |
+|---|---|
+| `FACT` | ACTIVE→UNDER_REVIEW; UNDER_REVIEW→CONFIRMED/ACTIVE; CONFIRMED→INVALIDATED |
+| `HYPOTHESIS` | ACTIVE→UNDER_REVIEW; UNDER_REVIEW→CONFIRMED/REJECTED/ACTIVE; CONFIRMED→INVALIDATED |
+| `DECISION` | ACTIVE→UNDER_REVIEW/RESOLVED; UNDER_REVIEW→CONFIRMED/ACTIVE; CONFIRMED→INVALIDATED |
+| `CONSTRAINT` | ACTIVE→UNDER_REVIEW; UNDER_REVIEW→CONFIRMED/REJECTED/ACTIVE; CONFIRMED→INVALIDATED |
+| `OPEN` | ACTIVE→UNDER_REVIEW; UNDER_REVIEW→RESOLVED/ACTIVE; RESOLVED→ACTIVE |
+
+`REJECTED` and `INVALIDATED` are terminal in the current matrix (`RESOLVED` can
+return to `ACTIVE` only for `item_type=OPEN`). Note: `OPEN` is an `item_type`,
+**not** an item status — every new item starts with `status="ACTIVE"`. `reason`
+is mandatory for every transition (empty/missing → `MISSING_EVIDENCE_OR_REASON`),
+which also satisfies the support requirement for final statuses
+(`CONFIRMED`, `REJECTED`, `INVALIDATED`, `RESOLVED`); `evidence_refs` remain
+optional but are the auditable way to attach supporting evidence.
+
+```json
+{
+  "schema_version": 1,
+  "operation": "TRANSITION_ITEM",
+  "task_id": "<task_id>",
+  "actor": "agent-1",
+  "fields": {
+    "item_id": "<item_id>",
+    "expected_version": 1,
+    "target_status": "UNDER_REVIEW",
+    "reason": "Begin review of the reliability hypothesis.",
+    "evidence_refs": ["<evidence_id>"]
+  },
+  "idempotency_key": "transition-001"
+}
+```
+
+## 6. `handoff` block (TRANSITION_ITEM only)
+
+Optional; binds the request to a policy `ActionProposal` plus `Approval` for a
+structural consistency check (`APPROVED_CONSISTENT` — **not** authorization).
+
+```json
+"handoff": {
+  "proposal": { "...": "ActionProposal document" },
+  "approval":  { "...": "Approval document" }
+}
+```
+
+- `proposal` fields: `proposal_id`, `proposal_fingerprint`, `task_id`,
+  `snapshot_source` (`"projection"`|`"event_log"`), `snapshot_sequence` (int
+  ≥ 1), `supporting_rules` (non-empty list of
+  `{policy_id, policy_version, rule_id, rule_version, outcome, priority|null}`),
+  `operation` (`"TRANSITION_ITEM"`), `item_id`, `target_status`,
+  `expected_version` (int ≥ 1), `requires_evidence` (bool), `requires_reason`
+  (bool), `preconditions` (list of str), `limitations` (list of str),
+  `explanation` (str), `proposal_basis`
+  (`"CURRENT_SNAPSHOT"`|`"HISTORICAL_CONTEXT"`), `proposal_text_version`
+  (int ≥ 1), `approval_status` (`"PENDING"`).
+- `approval` fields: `approval_id`, `proposal_id`, `proposal_fingerprint`,
+  `task_id`, `snapshot_sequence` (int ≥ 1), `approved_by` (str),
+  `approved_at` (ISO-8601 str), `scope` (`"SINGLE_PROPOSAL"`).
+- `fields.item_id`, `fields.target_status`, and `fields.expected_version`
+  must equal the proposal's values.
+- `proposal_id` and `proposal_fingerprint` are **recomputed** by the gateway;
+  caller-supplied values that do not match the content are rejected. Building
+  a valid handoff by hand requires reproducing the deterministic fingerprint —
+  treat `handoff` as optional and only supply it when produced by the policy /
+  simulation flow.
+
+## 7. Submit vs. Execute
+
+- `rsm_submit_change_request` is **read-only**: it validates against a single
+  snapshot and returns a check matrix (`checks` with `PASS` / `FAIL` /
+  `NOT_VERIFIABLE` / `NOT_APPLICABLE`, `valid`, `context_freshness`,
+  `execution_envelope`, `handoff_result`). `valid=true` means the request
+  passed validation at the evaluated watermark — it is **not** an approval, a
+  reservation, or an execution guarantee.
+- `rsm_execute_change_request` performs its **own** validation against live
+  state and commits through the deterministic core on success. Submit is not a
+  prerequisite.
+- `based_on.sequence` must equal the task's current `last_event_seq` **at
+  execution time**, otherwise execute rejects with `STALE_CONTEXT`. On submit,
+  a stale sequence only downgrades freshness (`STALE` → `NOT_VERIFIABLE`, not
+  `valid=false`); a sequence **greater** than the watermark is `INVALID` →
+  `valid=false`.
+- Non-versioned operations (`ADD_ITEM`, `ADD_EVIDENCE`, `LINK_EVIDENCE`,
+  `CREATE_RELATIONSHIP`) have no version guard: a request built on stale
+  context can still produce a real mutation at execute time. Re-fetch context
+  before executing if freshness matters.
+
+## 8. Idempotency
+
+- Scope: `(operation, idempotency_key)` where `operation` is the **core
+  method name** (`add_item`, `apply_transition`, …), not the wire name.
+- Same key + same normalized request → stored response replayed
+  (`replayed=true`, `executed=false`).
+- Same key + different request → `IDEMPOTENCY_CONFLICT`.
+- No explicit key → deterministic `agent:`-derived key (also suggested as
+  `suggested_idempotency_key` in a successful submit's `execution_envelope`).
+- Request equivalence uses the canonical core representation, not raw JSON
+  bytes — key order and whitespace do not matter.
+- `COMMIT_OUTCOME_UNKNOWN` (`executed=null`) means the commit outcome could
+  not be determined — retry with the **same** key and request, never a new
+  key.
+- Concurrent identical requests are not coalesced; the gateway does not offer
+  full linearizability.
+
+## 9. Error codes (structured, inside the response — not transport errors)
+
+| Code | Meaning |
+|---|---|
+| `VALIDATION_ERROR` | Malformed request, schema/type/enum violation, business-rule rejection |
+| `UNKNOWN_FIELD` | Unexpected field at any level |
+| `UNSUPPORTED_SCHEMA_VERSION` | `schema_version != 1` |
+| `REQUEST_TOO_LARGE` / `CONTEXT_TOO_LARGE` | Size limit exceeded |
+| `TASK_NOT_FOUND` | `task_id` does not exist |
+| `ITEM_NOT_FOUND` / `EVIDENCE_NOT_FOUND` / `RELATIONSHIP_NOT_FOUND` | Referenced object not in the task snapshot (submit/execute gates) or not found (core) |
+| `VERSION_CONFLICT` | `expected_version` mismatch |
+| `INVALID_TRANSITION` | Transition not allowed for the item type/status pair |
+| `MISSING_EVIDENCE_OR_REASON` | Final-state transition lacks support |
+| `DUPLICATE_RELATION` | Duplicate item–evidence link |
+| `DUPLICATE_RELATIONSHIP` | Duplicate active relationship |
+| `INVALID_RELATIONSHIP_CHANGE` | Direction-class change attempted |
+| `CROSS_TASK_REFERENCE` | Core detected a reference outside the task (execute path only; submit reports `*_NOT_FOUND` instead) |
+| `STALE_CONTEXT` | `based_on.sequence` ≠ current watermark at execute time |
+| `VALIDATION_FAILED` | Execute gate rejected; `details.check`/`details.error_code` name the failed check |
+| `IDEMPOTENCY_CONFLICT` | Key reuse with a different request |
+| `COMMIT_OUTCOME_UNKNOWN` | Commit outcome undetermined (`executed=null`); retry same key |
+| `POST_COMMIT_RESULT_UNAVAILABLE` | Mutation committed but stored result unreadable |
+| `INTEGRITY_VIOLATION` | Stored state/record inconsistent |
+| `STORAGE_BUSY` / `STORAGE_ERROR` | Storage-layer failure |
+| `INTERNAL_ERROR` | Unexpected internal failure |
+
+On submit, failures appear as `error` documents (`{"ok": false, "error":
+{code, message, details}}`) for request-level problems, or as `valid=false`
+with per-check `FAIL` results for semantic problems.
