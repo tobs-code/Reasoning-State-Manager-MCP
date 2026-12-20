@@ -27,7 +27,7 @@ def build_server(
     *,
     limits: "ContextLimits | None" = None,
 ) -> Any:
-    """Erzeugt den MCP-Server mit genau zwei RSM-Tools.
+    """Erzeugt den MCP-Server mit genau drei RSM-Tools.
 
     Args:
         manager: ReasoningStateManager für den AgentGateway.
@@ -74,6 +74,20 @@ def build_server(
         """
         return gateway.submit_change_request(request)
 
+    @server.tool()
+    def rsm_execute_change_request(request: str) -> dict:
+        """Führt einen strukturierten Change Request autoritativ aus.
+
+        `request` ist ein JSON-serialisiertes ChangeRequest-Dokument (Pfad A:
+        Duplikat-Keys, NaN/Infinity und nicht-objektive Roots werden abgelehnt).
+        Die Antwort ist das Gateway-Execute-Envelope: `executed`/`replayed`,
+        `result`, `validation` und `error`. Fachliche Ablehnungen
+        (VALIDATION_ERROR, STALE_CONTEXT, IDEMPOTENCY_CONFLICT u. a.) sind
+        Daten im Envelope, keine Transportfehler. Ein Aufruf kann eine
+        persistente Zustandsänderung auslösen.
+        """
+        return gateway.execute_change_request(request)
+
     return server
 
 
@@ -88,8 +102,9 @@ def main(argv: list[str] | None = None) -> int:
     """
     parser = argparse.ArgumentParser(
         prog="rsm-mcp",
-        description="RSM MCP-Server (stdio). Exponiert genau zwei Tools: "
-        "rsm_get_context und rsm_submit_change_request.",
+        description="RSM MCP-Server (stdio). Exponiert genau drei Tools: "
+        "rsm_get_context, rsm_submit_change_request und "
+        "rsm_execute_change_request.",
     )
     parser.add_argument(
         "--db",

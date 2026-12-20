@@ -1,8 +1,9 @@
-"""Phase 8 §11.3 — MCP-Referenzadapter (rsm/mcp_server.py).
+"""Phase 8 §11.3 + Paket C — MCP-Referenzadapter (rsm/mcp_server.py).
 
 Deckt Tool-Inventar, Gateway-Zuordnung, Pfad-A-Fehlersemantik,
 Schema-Rückweisung von Nicht-String-Argumenten, Ergebnisparität,
-Read-only-Nachweise und die optionale SDK-Dependency ab.
+Read-only-Nachweise, die optionale SDK-Dependency und den
+Execute-Pfad ``rsm_execute_change_request`` ab.
 """
 
 from __future__ import annotations
@@ -10,13 +11,17 @@ from __future__ import annotations
 import asyncio
 import ast
 import json
+import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
 from mcp.server.fastmcp.exceptions import ToolError
 
 from rsm import ReasoningStateManager, SQLiteStore
@@ -95,11 +100,15 @@ class MCPServerTests(unittest.TestCase):
 
     # -- tests -----------------------------------------------------------
 
-    def test_tool_inventory_exactly_two(self):
+    def test_tool_inventory_exactly_three(self):
         tools = asyncio.run(self.server.list_tools())
         self.assertEqual(
             sorted(t.name for t in tools),
-            ["rsm_get_context", "rsm_submit_change_request"],
+            [
+                "rsm_execute_change_request",
+                "rsm_get_context",
+                "rsm_submit_change_request",
+            ],
         )
         for tool in tools:
             schema = tool.inputSchema
@@ -156,6 +165,7 @@ class MCPServerTests(unittest.TestCase):
         for tool_name, method in (
             ("rsm_get_context", "get_context"),
             ("rsm_submit_change_request", "submit_change_request"),
+            ("rsm_execute_change_request", "execute_change_request"),
         ):
             for bad in bad_values:
                 with self.subTest(tool=tool_name, value=bad):
@@ -226,6 +236,10 @@ class MCPServerTests(unittest.TestCase):
         self._call(
             "rsm_submit_change_request", {"request": "{broken"}
         )
+        self._call(
+            "rsm_execute_change_request",
+            {"request": json.dumps(self._change_request("ADD_ITEM", {}))},
+        )
 
         self.assertEqual(self._persistent_state(), before)
         replay_after = self.rsm.verify_replay(task_id=self.task_id)
@@ -240,7 +254,11 @@ class MCPServerTests(unittest.TestCase):
             / "mcp_server.py"
         )
         tree = ast.parse(source.read_text(encoding="utf-8"))
-        tool_names = {"rsm_get_context", "rsm_submit_change_request"}
+        tool_names = {
+            "rsm_get_context",
+            "rsm_submit_change_request",
+            "rsm_execute_change_request",
+        }
         found = set()
         for node in ast.walk(tree):
             if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -263,7 +281,12 @@ class MCPServerTests(unittest.TestCase):
             call = ret.value
             self.assertIsInstance(call, ast.Call, node.name)
             self.assertIsInstance(call.func, ast.Attribute, node.name)
-            self.assertEqual(call.func.attr, "get_context" if node.name == "rsm_get_context" else "submit_change_request")
+            expected = {
+                "rsm_get_context": "get_context",
+                "rsm_submit_change_request": "submit_change_request",
+                "rsm_execute_change_request": "execute_change_request",
+            }[node.name]
+            self.assertEqual(call.func.attr, expected)
             self.assertIsInstance(call.func.value, ast.Name, node.name)
             self.assertEqual(call.func.value.id, "gateway", node.name)
             self.assertEqual(len(call.args), 1, node.name)
@@ -271,6 +294,333 @@ class MCPServerTests(unittest.TestCase):
             self.assertEqual(call.args[0].id, "request", node.name)
             self.assertEqual(call.keywords, [], node.name)
         self.assertEqual(found, tool_names)
+
+    # -- rsm_execute_change_request (Paket C) ------------------------------
+
+    def _execute_doc(self, key: str | None = None, **overrides) -> dict:
+        doc = self._change_request(
+            "ADD_ITEM",
+            self._add_item_fields(content="mcp-exec"),
+        )
+        if key is not None:
+            doc["idempotency_key"] = key
+        doc.update(overrides)
+        return doc
+
+    def test_execute_schema_has_single_request_argument(self):
+        tools = asyncio.run(self.server.list_tools())
+        tool = next(t for t in tools if t.name == "rsm_execute_change_request")
+        schema = tool.inputSchema
+        self.assertEqual(schema["type"], "object")
+        self.assertEqual(schema.get("required"), ["request"])
+        self.assertEqual(set(schema["properties"]), {"request"})
+        self.assertEqual(schema["properties"]["request"]["type"], "string")
+
+    def test_execute_passes_request_verbatim_and_calls_gateway_once(self):
+        raw = json.dumps(self._execute_doc(key="k-verbatim"))
+        captured = {}
+        real = AgentGateway.execute_change_request
+
+        def spy(gateway_self, request):
+            out = real(gateway_self, request)
+            captured["request"] = request
+            captured["response"] = out
+            return out
+
+        with patch.object(AgentGateway, "execute_change_request", spy):
+            result = self._call(
+                "rsm_execute_change_request", {"request": raw}
+            )
+        self.assertEqual(captured["request"], raw)
+        self.assertEqual(result, captured["response"])
+        self.assertTrue(result["executed"])
+        self.assertIsNone(result["error"])
+
+    def test_execute_result_is_complete_gateway_envelope(self):
+        doc = self._execute_doc(key="k-envelope")
+        mcp_result = self._call(
+            "rsm_execute_change_request", {"request": json.dumps(doc)}
+        )
+        for field in (
+            "schema_version", "contract_versions", "validation_id",
+            "request_hash", "operation", "task_id", "executed",
+            "replayed", "idempotency_key", "evaluated_at_sequence",
+            "executed_at_sequence", "result", "validation", "error",
+        ):
+            self.assertIn(field, mcp_result)
+        self.assertEqual(mcp_result["operation"], "ADD_ITEM")
+        self.assertEqual(mcp_result["task_id"], self.task_id)
+        self.assertEqual(mcp_result["idempotency_key"], "k-envelope")
+        self.assertTrue(mcp_result["executed"])
+        self.assertFalse(mcp_result["replayed"])
+        self.assertIsNone(mcp_result["error"])
+        self.assertTrue(mcp_result["validation"]["valid"])
+
+    def test_execute_domain_errors_stay_domain_responses(self):
+        # VALIDATION-Fehler: ADD_ITEM ohne fields-Pflichtfelder.
+        bad = self._change_request("ADD_ITEM", {})
+        result = self._call(
+            "rsm_execute_change_request", {"request": json.dumps(bad)}
+        )
+        self.assertFalse(result["executed"])
+        self.assertIsNotNone(result["error"])
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+
+        # STALE_CONTEXT: based_on-Watermark durch vorherige Mutation überholt.
+        wm = self._call(
+            "rsm_execute_change_request",
+            {"request": json.dumps(self._execute_doc(key="k-stale-1"))},
+        )["evaluated_at_sequence"]
+        stale_doc = self._execute_doc(
+            key="k-stale-2",
+            based_on={"kind": "SNAPSHOT", "sequence": wm},
+        )
+        stale = self._call(
+            "rsm_execute_change_request",
+            {"request": json.dumps(stale_doc)},
+        )
+        self.assertFalse(stale["executed"])
+        self.assertEqual(stale["error"]["code"], "STALE_CONTEXT")
+
+        # IDEMPOTENCY_CONFLICT: gleicher Key, abweichender Request.
+        conflict_doc = self._execute_doc(
+            key="k-conflict",
+            fields=self._add_item_fields(content="other"),
+        )
+        self._call(
+            "rsm_execute_change_request",
+            {"request": json.dumps(self._execute_doc(key="k-conflict"))},
+        )
+        conflict = self._call(
+            "rsm_execute_change_request",
+            {"request": json.dumps(conflict_doc)},
+        )
+        self.assertFalse(conflict["executed"])
+        self.assertEqual(
+            conflict["error"]["code"], "IDEMPOTENCY_CONFLICT"
+        )
+
+    def test_execute_duplicate_json_keys_rejected_by_gateway_parser(self):
+        raw = (
+            '{"schema_version": 1, "operation": "ADD_ITEM", '
+            '"operation": "ADD_ITEM", '
+            f'"task_id": "{self.task_id}", "actor": "a", "fields": {{}}}}'
+        )
+        json.loads(raw)  # Selbstcheck: gültige Syntax
+        result = self._call(
+            "rsm_execute_change_request", {"request": raw}
+        )
+        self.assertFalse(result["executed"])
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+        self.assertIn("duplicate", result["error"]["message"])
+
+    def test_execute_idempotency_key_passes_through_unchanged(self):
+        doc = self._execute_doc(key="mcp-explicit-key")
+        first = self._call(
+            "rsm_execute_change_request", {"request": json.dumps(doc)}
+        )
+        self.assertTrue(first["executed"])
+        self.assertEqual(first["idempotency_key"], "mcp-explicit-key")
+
+        second = self._call(
+            "rsm_execute_change_request", {"request": json.dumps(doc)}
+        )
+        self.assertFalse(second["executed"])
+        self.assertTrue(second["replayed"])
+        self.assertEqual(second["idempotency_key"], "mcp-explicit-key")
+
+        # Genau eine Mutation: Replay erzeugt kein zweites Event/Item.
+        snapshot = self.rsm.get_snapshot(self.task_id)
+        matches = [
+            i for i in snapshot.items
+            if i.get("content") == "mcp-exec"
+        ]
+        self.assertEqual(len(matches), 1)
+
+    def test_all_tools_share_single_gateway_instance(self):
+        names = [
+            "rsm_get_context",
+            "rsm_submit_change_request",
+            "rsm_execute_change_request",
+        ]
+        gateways = []
+        for name in names:
+            tool = self.server._tool_manager.get_tool(name)
+            self.assertIsNotNone(tool)
+            fn = tool.fn
+            self.assertIn("gateway", fn.__code__.co_freevars)
+            idx = fn.__code__.co_freevars.index("gateway")
+            gateways.append(fn.__closure__[idx].cell_contents)
+        self.assertIs(gateways[0], gateways[1])
+        self.assertIs(gateways[1], gateways[2])
+        self.assertIsInstance(gateways[0], AgentGateway)
+
+
+class MCPStdioIntegrationTests(unittest.TestCase):
+    """Paket C T13/T14 — echter stdio-ClientSession gegen ``python -m
+    rsm.mcp_server --db <file>`` mit unabhängiger SQLite-Kontrolle."""
+
+    REPO_ROOT = Path(__file__).resolve().parent.parent
+
+    def _run_session(self, db_path: Path, task_id: str, key: str):
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(self.REPO_ROOT)
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "rsm.mcp_server", "--db", str(db_path)],
+            env=env,
+            cwd=str(self.REPO_ROOT),
+        )
+
+        async def session():
+            async with stdio_client(params) as (read, write):
+                async with ClientSession(read, write) as session_:
+                    await session_.initialize()
+                    tools = await session_.list_tools()
+                    names = sorted(t.name for t in tools.tools)
+                    results = {}
+                    results["context"] = await session_.call_tool(
+                        "rsm_get_context",
+                        {
+                            "request": json.dumps(
+                                {
+                                    "schema_version": 1,
+                                    "kind": "CURRENT",
+                                    "task_id": task_id,
+                                }
+                            )
+                        },
+                    )
+                    results["execute"] = await session_.call_tool(
+                        "rsm_execute_change_request",
+                        {
+                            "request": json.dumps(
+                                {
+                                    "schema_version": 1,
+                                    "operation": "ADD_ITEM",
+                                    "task_id": task_id,
+                                    "actor": "agent-stdio",
+                                    "fields": {
+                                        "task_id": task_id,
+                                        "item_type": "FACT",
+                                        "content": "stdio-exec-item",
+                                    },
+                                    "idempotency_key": key,
+                                }
+                            )
+                        },
+                    )
+                    results["bad_args"] = await session_.call_tool(
+                        "rsm_execute_change_request", {"request": 123}
+                    )
+                    results["submit"] = await session_.call_tool(
+                        "rsm_submit_change_request",
+                        {
+                            "request": json.dumps(
+                                {
+                                    "schema_version": 1,
+                                    "operation": "ADD_ITEM",
+                                    "task_id": task_id,
+                                    "actor": "agent-stdio",
+                                    "fields": {
+                                        "task_id": task_id,
+                                        "item_type": "FACT",
+                                        "content": "submit-only",
+                                    },
+                                }
+                            )
+                        },
+                    )
+                    return names, results
+
+        return asyncio.run(session())
+
+    def test_stdio_execute_full_path_with_independent_db_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "rsm.db"
+            store = SQLiteStore(str(db_path))
+            try:
+                rsm = ReasoningStateManager(store, FixedClock())
+                task = rsm.create_task(
+                    idempotency_key="stdio-task", title="stdio"
+                )
+                task_id = task["task_id"]
+                events_before = len(rsm.get_events(task_id=task_id))
+                snapshot_before = rsm.get_snapshot(task_id=task_id)
+                items_before = len(snapshot_before.items)
+            finally:
+                store.close()
+
+            names, results = self._run_session(
+                db_path, task_id, "stdio-exec-key"
+            )
+
+            # T14: Tool-Inventar und bestehende Tools über stdio.
+            self.assertEqual(
+                names,
+                [
+                    "rsm_execute_change_request",
+                    "rsm_get_context",
+                    "rsm_submit_change_request",
+                ],
+            )
+            ctx = results["context"]
+            self.assertFalse(ctx.isError)
+            # dict-Return wird als JSON-Text-Content transportiert
+            # (structuredContent ist für `-> dict` nicht gesetzt).
+            self.assertIsNone(ctx.structuredContent)
+            ctx_doc = json.loads(ctx.content[0].text)
+            self.assertEqual(ctx_doc["task_id"], task_id)
+            sub = results["submit"]
+            self.assertFalse(sub.isError)
+            self.assertTrue(json.loads(sub.content[0].text)["valid"])
+
+            # T7: Transportfehler bleibt Framework-Fehler.
+            bad = results["bad_args"]
+            self.assertTrue(bad.isError)
+            self.assertIsNone(bad.structuredContent)
+
+            # Execute-Ergebnis: vollständiges Envelope, isError=False.
+            exe = results["execute"]
+            self.assertFalse(exe.isError)
+            env = json.loads(exe.content[0].text)
+            self.assertTrue(env["executed"])
+            self.assertFalse(env["replayed"])
+            self.assertIsNone(env["error"])
+            self.assertEqual(env["operation"], "ADD_ITEM")
+            self.assertEqual(env["idempotency_key"], "stdio-exec-key")
+
+            # Unabhängige Persistenzprüfung (neue Verbindung, gleicher File).
+            store2 = SQLiteStore(str(db_path))
+            try:
+                rsm2 = ReasoningStateManager(store2, FixedClock())
+                snap = rsm2.get_snapshot(task_id=task_id)
+                events = rsm2.get_events(task_id=task_id)
+                # Genau +1 Event: ADD_ITEM-Execute; Submit ist read-only.
+                self.assertEqual(len(events), events_before + 1)
+                self.assertEqual(len(snap.items), items_before + 1)
+                item = [
+                    i for i in snap.items
+                    if i.get("content") == "stdio-exec-item"
+                ]
+                self.assertEqual(len(item), 1)
+                # Submit-Dokument erzeugte keine Item-Mutation:
+                submit_items = [
+                    i for i in snap.items
+                    if i.get("content") == "submit-only"
+                ]
+                self.assertEqual(len(submit_items), 0)
+
+                replay = rsm2.verify_replay(task_id=task_id)
+                self.assertTrue(replay.consistent)
+                idem = store2.connection.execute(
+                    "SELECT COUNT(*) c FROM idempotency_records "
+                    "WHERE idempotency_key = ?",
+                    ("stdio-exec-key",),
+                ).fetchone()["c"]
+                self.assertEqual(idem, 1)
+            finally:
+                store2.close()
 
 
 class MCPDependencyTests(unittest.TestCase):
