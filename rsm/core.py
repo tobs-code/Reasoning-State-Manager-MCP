@@ -656,41 +656,44 @@ class ReasoningStateManager:
                 raise IntegrityViolation("relationship references a missing item")
 
     def get_item(self, item_id: str) -> dict[str, Any]:
-        row = self.store.connection.execute("SELECT * FROM items WHERE item_id = ?", (item_id,)).fetchone()
-        if row is None:
-            raise ItemNotFound(item_id)
-        result = self._item(row)
-        result["evidence"] = [dict(r) for r in self.store.connection.execute("SELECT * FROM item_evidence WHERE item_id = ? ORDER BY evidence_id, relation", (item_id,))]
-        return result
+        with self.store._read_transaction() as conn:
+            row = conn.execute("SELECT * FROM items WHERE item_id = ?", (item_id,)).fetchone()
+            if row is None:
+                raise ItemNotFound(item_id)
+            result = self._item(row)
+            result["evidence"] = [dict(r) for r in conn.execute("SELECT * FROM item_evidence WHERE item_id = ? ORDER BY evidence_id, relation", (item_id,))]
+            return result
 
     def list_items(self, *, task_id: str, statuses: Iterable[str] | None = None, item_type: str | None = None) -> list[dict[str, Any]]:
-        self._task(self.store.connection, task_id)
-        clauses = ["task_id = ?"]
-        params: list[Any] = [task_id]
-        if statuses is not None:
-            values = [str(x) for x in statuses]
-            if not values or any(x not in {s.value for s in ItemStatus} for x in values):
-                raise ValidationError("invalid status filter")
-            clauses.append("status IN (" + ",".join("?" for _ in values) + ")")
-            params.extend(values)
-        if item_type is not None:
-            try:
-                item_type = ItemType(item_type).value
-            except ValueError as exc:
-                raise ValidationError("invalid item_type filter") from exc
-            clauses.append("item_type = ?")
-            params.append(item_type)
-        rows = self.store.connection.execute(f"SELECT * FROM items WHERE {' AND '.join(clauses)} ORDER BY item_id", params)
-        return [self._item(row) for row in rows]
+        with self.store._read_transaction() as conn:
+            self._task(conn, task_id)
+            clauses = ["task_id = ?"]
+            params: list[Any] = [task_id]
+            if statuses is not None:
+                values = [str(x) for x in statuses]
+                if not values or any(x not in {s.value for s in ItemStatus} for x in values):
+                    raise ValidationError("invalid status filter")
+                clauses.append("status IN (" + ",".join("?" for _ in values) + ")")
+                params.extend(values)
+            if item_type is not None:
+                try:
+                    item_type = ItemType(item_type).value
+                except ValueError as exc:
+                    raise ValidationError("invalid item_type filter") from exc
+                clauses.append("item_type = ?")
+                params.append(item_type)
+            rows = conn.execute(f"SELECT * FROM items WHERE {' AND '.join(clauses)} ORDER BY item_id", params)
+            return [self._item(row) for row in rows]
 
     def propose_transition(self, *, item_id: str, target_status: str, reason: str, evidence_refs: Iterable[str] = ()) -> TransitionProposal:
-        row = self.store.connection.execute("SELECT * FROM items WHERE item_id = ?", (item_id,)).fetchone()
-        if row is None:
-            raise ItemNotFound(item_id)
-        refs = tuple(evidence_refs)
-        self._validate_transition(row, target_status, reason, refs)
-        self._validate_refs(self.store.connection, row["task_id"], refs)
-        return TransitionProposal(item_id, row["version"], row["status"], target_status, reason.strip(), refs)
+        with self.store._read_transaction() as conn:
+            row = conn.execute("SELECT * FROM items WHERE item_id = ?", (item_id,)).fetchone()
+            if row is None:
+                raise ItemNotFound(item_id)
+            refs = tuple(evidence_refs)
+            self._validate_transition(row, target_status, reason, refs)
+            self._validate_refs(conn, row["task_id"], refs)
+            return TransitionProposal(item_id, row["version"], row["status"], target_status, reason.strip(), refs)
 
     def apply_transition(self, *, idempotency_key: str, item_id: str, expected_version: int, target_status: str, reason: str, evidence_refs: Iterable[str] = ()) -> dict[str, Any]:
         self._require_key(idempotency_key)

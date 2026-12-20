@@ -5,6 +5,7 @@ import sqlite3
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 
 from rsm import ReasoningStateManager, SQLiteStore
@@ -91,6 +92,28 @@ class QueryInterleavingConnection:
             self.interleaved = True
             self.callback()
         return result
+
+    def close(self):
+        self.connection.close()
+
+
+class BeforeSelectConnection:
+    """Feuert einen Callback einmalig unmittelbar vor der ersten
+    SELECT-Ausführung, deren SQL ``marker`` enthält. Simuliert einen
+    parallelen Schreibvorgang, der zwischen zwei zusammengehörigen
+    Leseabfragen committed."""
+
+    def __init__(self, connection, marker, callback):
+        self.connection = connection
+        self.marker = marker
+        self.callback = callback
+        self.interleaved = False
+
+    def execute(self, sql, parameters=()):
+        if not self.interleaved and self.marker in sql:
+            self.interleaved = True
+            self.callback()
+        return self.connection.execute(sql, parameters)
 
     def close(self):
         self.connection.close()
@@ -196,6 +219,142 @@ class RSMTests(unittest.TestCase):
                 second.apply_transition(idempotency_key="second-review", item_id=item["item_id"], expected_version=1, target_status="UNDER_REVIEW", reason="second")
             first_store.close()
             second_store.close()
+
+    def test_get_item_reads_item_and_links_from_one_snapshot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = f"{directory}/get-item-snapshot.sqlite"
+            setup_store = SQLiteStore(path)
+            setup = ReasoningStateManager(setup_store, FixedClock())
+            task = setup.create_task(idempotency_key="snap-task", title="Snapshot")
+            item = setup.add_item(idempotency_key="snap-item", task_id=task["task_id"], item_type="FACT", content="claim")
+            evidence = setup.add_evidence(idempotency_key="snap-evidence", task_id=task["task_id"], kind="TEST_RESULT", content="observed")
+            setup.link_evidence(idempotency_key="snap-link", item_id=item["item_id"], evidence_id=evidence["evidence_id"], relation="SUPPORTS", created_by="tester")
+            setup_store.close()
+
+            reader_store = SQLiteStore(path)
+            reader = ReasoningStateManager(reader_store, FixedClock())
+            writer_store = SQLiteStore(path)
+            writer = ReasoningStateManager(writer_store, FixedClock())
+            late_evidence = writer.add_evidence(idempotency_key="snap-late-evidence", task_id=task["task_id"], kind="TEST_RESULT", content="late")
+            errors = []
+
+            def link_during_read():
+                try:
+                    writer.link_evidence(idempotency_key="snap-late-link", item_id=item["item_id"], evidence_id=late_evidence["evidence_id"], relation="CONTEXT", created_by="tester")
+                except Exception as exc:
+                    errors.append(exc)
+
+            wrapped = BeforeSelectConnection(reader_store.connection, "FROM item_evidence", link_during_read)
+            reader_store.connection = wrapped
+            try:
+                result = reader.get_item(item["item_id"])
+            finally:
+                reader_store.close()
+                writer_store.close()
+
+            self.assertEqual(errors, [])
+            self.assertTrue(wrapped.interleaved)
+            self.assertEqual(result["item_id"], item["item_id"])
+            self.assertEqual(result["version"], item["version"])
+            self.assertEqual([link["evidence_id"] for link in result["evidence"]], [evidence["evidence_id"]])
+
+            check_store = SQLiteStore(path)
+            check = ReasoningStateManager(check_store, FixedClock())
+            persisted = check.get_item(item["item_id"])
+            check_store.close()
+            self.assertEqual(len(persisted["evidence"]), 2)
+
+    def test_list_items_reads_task_check_and_rows_from_one_snapshot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = f"{directory}/list-items-snapshot.sqlite"
+            setup_store = SQLiteStore(path)
+            setup = ReasoningStateManager(setup_store, FixedClock())
+            task = setup.create_task(idempotency_key="snap-task", title="Snapshot")
+            first = setup.add_item(idempotency_key="snap-item-1", task_id=task["task_id"], item_type="FACT", content="first")
+            setup_store.close()
+
+            reader_store = SQLiteStore(path)
+            reader = ReasoningStateManager(reader_store, FixedClock())
+            writer_store = SQLiteStore(path)
+            writer = ReasoningStateManager(writer_store, FixedClock())
+            errors = []
+
+            def add_during_read():
+                try:
+                    writer.add_item(idempotency_key="snap-item-2", task_id=task["task_id"], item_type="FACT", content="second")
+                except Exception as exc:
+                    errors.append(exc)
+
+            wrapped = BeforeSelectConnection(reader_store.connection, "FROM items WHERE task_id", add_during_read)
+            reader_store.connection = wrapped
+            try:
+                result = reader.list_items(task_id=task["task_id"])
+            finally:
+                reader_store.close()
+                writer_store.close()
+
+            self.assertEqual(errors, [])
+            self.assertTrue(wrapped.interleaved)
+            self.assertEqual([entry["item_id"] for entry in result], [first["item_id"]])
+
+            check_store = SQLiteStore(path)
+            check = ReasoningStateManager(check_store, FixedClock())
+            persisted = check.list_items(task_id=task["task_id"])
+            check_store.close()
+            self.assertEqual(len(persisted), 2)
+
+    def test_propose_transition_validates_refs_from_one_snapshot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = f"{directory}/propose-snapshot.sqlite"
+            setup_store = SQLiteStore(path)
+            setup = ReasoningStateManager(setup_store, FixedClock())
+            task = setup.create_task(idempotency_key="snap-task", title="Snapshot")
+            item = setup.add_item(idempotency_key="snap-item", task_id=task["task_id"], item_type="HYPOTHESIS", content="claim")
+            setup_store.close()
+
+            reader_store = SQLiteStore(path)
+            reader = ReasoningStateManager(reader_store, FixedClock())
+            writer_store = SQLiteStore(path)
+            writer = ReasoningStateManager(writer_store, FixedClock())
+            errors = []
+
+            def add_evidence_during_read():
+                try:
+                    writer.add_evidence(idempotency_key="snap-late-evidence", task_id=task["task_id"], kind="TEST_RESULT", content="late")
+                except Exception as exc:
+                    errors.append(exc)
+
+            wrapped = BeforeSelectConnection(reader_store.connection, "FROM evidence WHERE evidence_id", add_evidence_during_read)
+            reader_store.connection = wrapped
+            from rsm import core as rsm_core
+
+            real_new_id = rsm_core._new_id
+            issued = []
+
+            def controlled_new_id():
+                if not issued:
+                    issued.append(True)
+                    return "mid-read-evidence"
+                return real_new_id()
+
+            try:
+                with mock.patch("rsm.core._new_id", side_effect=controlled_new_id):
+                    with self.assertRaises(EvidenceNotFound):
+                        reader.propose_transition(item_id=item["item_id"], target_status="UNDER_REVIEW", reason="review", evidence_refs=("mid-read-evidence",))
+            finally:
+                reader_store.close()
+                writer_store.close()
+
+            self.assertEqual(errors, [])
+            self.assertTrue(wrapped.interleaved)
+            self.assertEqual(issued, [True])
+
+            check_store = SQLiteStore(path)
+            try:
+                persisted = check_store.connection.execute("SELECT COUNT(*) FROM evidence WHERE evidence_id = 'mid-read-evidence'").fetchone()[0]
+            finally:
+                check_store.close()
+            self.assertEqual(persisted, 1)
 
     def test_replay_rejects_each_manipulated_event_header(self):
         item = self.add_item()
