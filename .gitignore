@@ -38,3 +38,6 @@ coverage.xml
 Thumbs.db
 skills/
 temp/
+
+# Benchmark-Artefakte (Datenbanken, Manifeste) — keine Quelldateien
+benchmarks/data/
