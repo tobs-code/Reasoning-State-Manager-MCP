@@ -100,11 +100,12 @@ class MCPServerTests(unittest.TestCase):
 
     # -- tests -----------------------------------------------------------
 
-    def test_tool_inventory_exactly_three(self):
+    def test_tool_inventory_exactly_four(self):
         tools = asyncio.run(self.server.list_tools())
         self.assertEqual(
             sorted(t.name for t in tools),
             [
+                "rsm_create_task",
                 "rsm_execute_change_request",
                 "rsm_get_context",
                 "rsm_submit_change_request",
@@ -130,6 +131,7 @@ class MCPServerTests(unittest.TestCase):
         self.assertEqual(
             set(tools),
             {
+                "rsm_create_task",
                 "rsm_get_context",
                 "rsm_submit_change_request",
                 "rsm_execute_change_request",
@@ -142,6 +144,15 @@ class MCPServerTests(unittest.TestCase):
             # Englisch: keine deutschen Funktionswörter.
             for german in ("und ", "der ", "die ", "das ", "ist ", "für "):
                 self.assertNotIn(german, desc.lower(), (name, german))
+
+        crt = tools["rsm_create_task"].description.lower()
+        self.assertIn("persistent mutation", crt)
+        self.assertIn("idempotency", crt)
+        self.assertIn("idempotency_conflict", crt)
+        self.assertIn("create_task", crt)  # Idempotenz-Scope
+        self.assertIn("does not create items", crt)
+        self.assertIn("task_id", crt)
+        self.assertIn("no additional authorization", crt)
 
         ctx = tools["rsm_get_context"].description.lower()
         self.assertIn("read-only", ctx)
@@ -211,6 +222,7 @@ class MCPServerTests(unittest.TestCase):
     def test_non_string_rejected_by_schema_without_gateway_call(self):
         bad_values = [123, {"a": 1}, ["x"], None, True]
         for tool_name, method in (
+            ("rsm_create_task", "create_task"),
             ("rsm_get_context", "get_context"),
             ("rsm_submit_change_request", "submit_change_request"),
             ("rsm_execute_change_request", "execute_change_request"),
@@ -303,6 +315,7 @@ class MCPServerTests(unittest.TestCase):
         )
         tree = ast.parse(source.read_text(encoding="utf-8"))
         tool_names = {
+            "rsm_create_task",
             "rsm_get_context",
             "rsm_submit_change_request",
             "rsm_execute_change_request",
@@ -330,6 +343,7 @@ class MCPServerTests(unittest.TestCase):
             self.assertIsInstance(call, ast.Call, node.name)
             self.assertIsInstance(call.func, ast.Attribute, node.name)
             expected = {
+                "rsm_create_task": "create_task",
                 "rsm_get_context": "get_context",
                 "rsm_submit_change_request": "submit_change_request",
                 "rsm_execute_change_request": "execute_change_request",
@@ -485,8 +499,126 @@ class MCPServerTests(unittest.TestCase):
         ]
         self.assertEqual(len(matches), 1)
 
+    # -- rsm_create_task ---------------------------------------------------
+
+    def _create_doc(self, key: str | None = None, **overrides) -> dict:
+        doc = {"schema_version": 1, "title": "MCP Task"}
+        if key is not None:
+            doc["idempotency_key"] = key
+        doc.update(overrides)
+        return doc
+
+    def test_create_task_schema_has_single_request_argument(self):
+        tools = asyncio.run(self.server.list_tools())
+        tool = next(t for t in tools if t.name == "rsm_create_task")
+        schema = tool.inputSchema
+        self.assertEqual(schema["type"], "object")
+        self.assertEqual(schema.get("required"), ["request"])
+        self.assertEqual(set(schema["properties"]), {"request"})
+        self.assertEqual(schema["properties"]["request"]["type"], "string")
+
+    def test_create_task_passes_request_verbatim_and_calls_gateway_once(self):
+        raw = json.dumps(self._create_doc(key="crt-verbatim"))
+        captured = {}
+        real = AgentGateway.create_task
+
+        def spy(gateway_self, request):
+            out = real(gateway_self, request)
+            captured["request"] = request
+            captured["response"] = out
+            return out
+
+        with patch.object(AgentGateway, "create_task", spy):
+            result = self._call("rsm_create_task", {"request": raw})
+        self.assertEqual(captured["request"], raw)
+        self.assertEqual(result, captured["response"])
+        self.assertTrue(result["executed"])
+        self.assertIsNone(result["error"])
+
+    def test_create_task_result_is_complete_envelope(self):
+        result = self._call(
+            "rsm_create_task",
+            {"request": json.dumps(self._create_doc(key="crt-envelope"))},
+        )
+        for field in (
+            "schema_version", "contract_versions", "validation_id",
+            "request_hash", "operation", "task_id", "executed",
+            "replayed", "idempotency_key", "evaluated_at_sequence",
+            "executed_at_sequence", "result", "validation", "error",
+        ):
+            self.assertIn(field, result)
+        self.assertEqual(result["operation"], "CREATE_TASK")
+        self.assertEqual(result["idempotency_key"], "crt-envelope")
+        self.assertTrue(result["executed"])
+        self.assertFalse(result["replayed"])
+        self.assertIsNone(result["error"])
+        self.assertEqual(result["result"]["title"], "MCP Task")
+        self.assertEqual(result["task_id"], result["result"]["task_id"])
+
+    def test_create_task_replay_and_conflict_via_mcp(self):
+        doc = self._create_doc(key="crt-idem")
+        raw = json.dumps(doc)
+        first = self._call("rsm_create_task", {"request": raw})
+        second = self._call("rsm_create_task", {"request": raw})
+        self.assertTrue(first["executed"])
+        self.assertFalse(second["executed"])
+        self.assertTrue(second["replayed"])
+        self.assertEqual(second["result"], first["result"])
+
+        conflict = self._call(
+            "rsm_create_task",
+            {
+                "request": json.dumps(
+                    self._create_doc(key="crt-idem", title="Other")
+                )
+            },
+        )
+        self.assertFalse(conflict["executed"])
+        self.assertEqual(conflict["error"]["code"], "IDEMPOTENCY_CONFLICT")
+
+        # Genau ein Task/Event trotz Replay + Conflict.
+        self.assertEqual(
+            self.store.connection.execute(
+                "SELECT COUNT(*) c FROM tasks"
+            ).fetchone()["c"],
+            2,  # setUp-Task + erzeugter Task
+        )
+
+    def test_create_task_invalid_request_returns_error_envelope(self):
+        result = self._call(
+            "rsm_create_task",
+            {"request": json.dumps({"schema_version": 1, "title": ""})},
+        )
+        self.assertFalse(result["executed"])
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+        self.assertIsNone(result["task_id"])
+        self.assertIsNone(result["result"])
+
+    def test_create_task_result_usable_by_get_context(self):
+        created = self._call(
+            "rsm_create_task",
+            {"request": json.dumps(self._create_doc(key="crt-ctx"))},
+        )
+        task_id = created["result"]["task_id"]
+        ctx = self._call(
+            "rsm_get_context",
+            {
+                "request": json.dumps(
+                    {
+                        "schema_version": 1,
+                        "kind": "CURRENT",
+                        "task_id": task_id,
+                    }
+                )
+            },
+        )
+        self.assertEqual(ctx["task_id"], task_id)
+        self.assertEqual(ctx["task"]["title"], "MCP Task")
+        self.assertEqual(ctx["snapshot_sequence"], 1)
+
     def test_all_tools_share_single_gateway_instance(self):
         names = [
+            "rsm_create_task",
             "rsm_get_context",
             "rsm_submit_change_request",
             "rsm_execute_change_request",
@@ -607,6 +739,7 @@ class MCPStdioIntegrationTests(unittest.TestCase):
             self.assertEqual(
                 names,
                 [
+                    "rsm_create_task",
                     "rsm_execute_change_request",
                     "rsm_get_context",
                     "rsm_submit_change_request",

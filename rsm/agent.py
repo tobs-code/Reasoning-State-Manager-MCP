@@ -7,7 +7,7 @@ Rev. 1.5, §3.1; docs/rsm-agent-execution-architecture.md Rev. 4):
 - ``get_context``/``submit_change_request``: read-only, keine Storage-/
   DB-Schreibzugriffe, keine Transaktionen, keine Events, keine
   Idempotency-Records;
-- ``execute_change_request``: kontrollierte Mutation ausschließlich über
+- ``execute_change_request``/``create_task``: kontrollierte Mutation ausschließlich über
   die öffentlichen Core-Methoden mit Idempotenzklammer (Probe 1 →
   Gate-Region → Core-Aufruf → Read-Back); der Gateway mutiert nie direkt;
 - ``validate_change`` bleibt read-only und ist die einzige semantische
@@ -286,6 +286,22 @@ _EXECUTION_CONTRACT_VERSIONS = {
     "error_codes": 1,
 }
 
+# CreateTaskRequest-Vertrag (Gateway-eigene Operation, kein
+# ChangeRequest): ``schema_version``/``title`` erforderlich,
+# ``idempotency_key`` optional mit deterministischem ``agent:``-Default.
+_CREATE_TASK_REQUEST_FIELDS = {
+    "schema_version",
+    "title",
+    "idempotency_key",
+}
+_CREATE_TASK_CONTRACT_VERSIONS = {
+    "create_task_request": 1,
+    "execution": 1,
+    "error_codes": 1,
+}
+_CREATE_TASK_CORE_OPERATION = "create_task"
+_CREATE_TASK_OPERATION = "CREATE_TASK"
+
 _CONTEXT_NOTE = (
     "Struktur, IDs, Versionen und Status sind RSM-Projektionsdaten; NUR freie "
     "Inhaltsfelder (item.content, evidence.content, reason, provenance-Werte, "
@@ -385,6 +401,22 @@ class AgentGateway:
     def execute_change_request(self, request: Mapping | str | bytes) -> dict[str, Any]:
         try:
             return self._execute_change_request(request)
+        except _Reject as exc:
+            return _execute_error_document(exc.code, str(exc), exc.details)
+        except RequestTooLarge as exc:
+            return _execute_error_document("REQUEST_TOO_LARGE", str(exc))
+        except ContextTooLarge as exc:
+            return _execute_error_document("CONTEXT_TOO_LARGE", str(exc))
+        except ValidationError as exc:
+            return _execute_error_document("VALIDATION_ERROR", str(exc))
+        except Exception:
+            return _execute_error_document(
+                "INTERNAL_ERROR", "internal error", {"internal": True}
+            )
+
+    def create_task(self, request: Mapping | str | bytes) -> dict[str, Any]:
+        try:
+            return self._create_task(request)
         except _Reject as exc:
             return _execute_error_document(exc.code, str(exc), exc.details)
         except RequestTooLarge as exc:
@@ -749,6 +781,68 @@ class AgentGateway:
         return self._post_commit_response(
             doc, operation, key, core_request, gate_ctx
         )
+
+    # ------------------------------------------------------------------
+    # create_task — Gateway-eigene Mutation mit derselben Idempotenzklammer
+    # wie execute_change_request, aber ohne Task-Watermark/Gate-Region:
+    # es existiert noch kein Task, gegen den validiert werden könnte.
+    # ------------------------------------------------------------------
+
+    def _create_task(self, request: Mapping | str | bytes) -> dict[str, Any]:
+        document_in = self._parse_input(request)
+        req = self._validate_create_task_request(document_in)
+        key = _resolve_create_task_key(req)
+        core_request = ReasoningStateManager._core_request_create_task(
+            title=req["title"]
+        )
+
+        doc = _create_task_response()
+        doc["request_hash"] = request_hash(_canonical_create_task_request(req))
+        doc["operation"] = _CREATE_TASK_OPERATION
+        doc["idempotency_key"] = key
+
+        gate_ctx: dict[str, Any] = {"evaluated_at": None, "validation": None}
+        status, payload = self._idempotent_probe(
+            _CREATE_TASK_CORE_OPERATION, key, core_request
+        )
+        if status == "REPLAY_FOUND":
+            doc["replayed"] = True
+            doc["result"] = payload.response
+            doc["executed_at_sequence"] = payload.executed_at_sequence
+        elif status == "CONFLICT":
+            doc["error"] = _execute_error_payload(
+                "IDEMPOTENCY_CONFLICT", str(payload), {}
+            )
+        elif status == "PROBE_FAILED":
+            reject = _probe_failed_reject(payload)
+            doc["error"] = _execute_error_payload(
+                reject.code, str(reject), reject.details
+            )
+        else:
+            try:
+                self._manager.create_task(
+                    idempotency_key=key, title=req["title"]
+                )
+            except Exception as exc:
+                doc = self._after_core_exception(
+                    doc,
+                    _CREATE_TASK_CORE_OPERATION,
+                    key,
+                    core_request,
+                    gate_ctx,
+                    exc,
+                )
+            else:
+                doc = self._post_commit_response(
+                    doc,
+                    _CREATE_TASK_CORE_OPERATION,
+                    key,
+                    core_request,
+                    gate_ctx,
+                )
+        if isinstance(doc.get("result"), dict):
+            doc["task_id"] = doc["result"].get("task_id")
+        return doc
 
     def _evaluate_execute_gates(
         self,
@@ -1187,6 +1281,27 @@ class AgentGateway:
             "as_of_sequence": as_of,
         }
 
+    def _validate_create_task_request(self, doc: dict[str, Any]) -> dict[str, Any]:
+        _check_fields(doc, _CREATE_TASK_REQUEST_FIELDS, "create task request")
+        schema_version = _require_int(doc, "schema_version")
+        if schema_version != 1:
+            raise _Reject("UNSUPPORTED_SCHEMA_VERSION", "unsupported schema_version")
+        title = _require_str(doc, "title")
+        if not title.strip():
+            raise _Reject("VALIDATION_ERROR", "title must not be empty")
+        idempotency_key = doc.get("idempotency_key")
+        if idempotency_key is not None and (
+            type(idempotency_key) is not str or not idempotency_key.strip()
+        ):
+            raise _Reject(
+                "VALIDATION_ERROR", "idempotency_key must be a non-empty str"
+            )
+        return {
+            "schema_version": 1,
+            "title": title,
+            "idempotency_key": idempotency_key,
+        }
+
     def _validate_change_request(self, doc: dict[str, Any]) -> dict[str, Any]:
         _check_fields(doc, _CHANGE_REQUEST_FIELDS, "change request")
         schema_version = _require_int(doc, "schema_version")
@@ -1490,6 +1605,29 @@ def _resolve_idempotency_key(req: dict[str, Any]) -> str:
         {
             "domain": "rsm.phase8.idem_key.v1",
             "request_hash": request_hash(_canonical_request(req)),
+        }
+    )
+
+
+def _canonical_create_task_request(req: dict[str, Any]) -> dict[str, Any]:
+    """Kanonische Form des CreateTaskRequest für ``request_hash``:
+    ``idempotency_key`` ist wie beim ChangeRequest nicht Teil des Hashes."""
+    return {
+        "schema_version": req["schema_version"],
+        "title": req["title"],
+    }
+
+
+def _resolve_create_task_key(req: dict[str, Any]) -> str:
+    """Expliziter Caller-Key oder deterministischer ``agent:``-Default —
+    gleicher Mechanismus wie ``_resolve_idempotency_key``."""
+    explicit = req.get("idempotency_key")
+    if explicit is not None:
+        return explicit
+    return "agent:" + request_hash(
+        {
+            "domain": "rsm.phase8.idem_key.v1",
+            "request_hash": request_hash(_canonical_create_task_request(req)),
         }
     )
 
@@ -1932,6 +2070,15 @@ def _execute_response() -> dict[str, Any]:
         "validation": None,
         "error": None,
     }
+
+
+def _create_task_response() -> dict[str, Any]:
+    """Execute-Envelope-Form für ``create_task`` mit eigenem
+    Contract-Versions-Set; Feldmenge und ``null``-Konvention wie
+    ``_execute_response``."""
+    doc = _execute_response()
+    doc["contract_versions"] = dict(_CREATE_TASK_CONTRACT_VERSIONS)
+    return doc
 
 
 def _execute_error_payload(

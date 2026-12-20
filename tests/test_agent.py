@@ -241,8 +241,12 @@ class GatewayConstructionTests(AgentGatewayBase):
             AgentGateway(object())  # type: ignore[arg-type]
 
     def test_public_api_has_no_write_methods(self):
+        # ``create_task`` ist seit der Gateway-Erweiterung eine
+        # first-class Gateway-Operation (CreateTaskRequest-Vertrag,
+        # eigene Idempotenzklammer) — kein rohe Core-Passthrough-Methode
+        # wie die übrigen Schreiboperationen.
         forbidden = {
-            "create_task", "add_item", "add_evidence", "link_evidence",
+            "add_item", "add_evidence", "link_evidence",
             "create_relationship", "change_relationship", "revoke_relationship",
             "apply_transition",
         }
@@ -2531,12 +2535,17 @@ class IntegrationTests(AgentGatewayBase):
         for method in (
             "apply_transition", "add_item(", "add_evidence(",
             "link_evidence(", "create_relationship(", "change_relationship(",
-            "revoke_relationship(", "create_task(",
+            "revoke_relationship(",
         ):
             # Nur die erlaubten validate_change/reconstruct/get_snapshot-Aufrufe
             # dürfen vorkommen; Schreibmethoden-Namen dürfen nicht als
             # self._manager.<methode>-Aufrufe erscheinen.
             self.assertNotIn(f"self._manager.{method}", source)
+        # create_task ist die einzige Core-Mutation mit direktem Literal-Aufruf
+        # (in _create_task, innerhalb der Idempotenzklammer); alle anderen
+        # Schreiboperationen laufen ausschließlich über getattr-Dispatch in
+        # _execute_change_request.
+        self.assertEqual(source.count("self._manager.create_task("), 1)
 
     def _assert_internal_error(self, result: dict, sensitive: str) -> None:
         """Gemeinsame Assertions für den Catch-All-Pfad (§9.1)."""

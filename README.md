@@ -53,10 +53,11 @@ flowchart LR
     end
 
     subgraph Adapter["Transport adapter (optional)"]
-        MCP["MCP server (stdio)<br/>3 tools"]
+        MCP["MCP server (stdio)<br/>4 tools"]
     end
 
     subgraph Gateway["AgentGateway"]
+        CT["create_task<br/>(idempotent execute)"]
         GC["get_context<br/>(read-only)"]
         SV["submit_change_request<br/>(validation only)"]
         EX["execute_change_request<br/>(idempotent execute)"]
@@ -74,6 +75,7 @@ flowchart LR
     Agent -->|"tool calls"| MCP
     Agent -.->|"direct Python API"| Gateway
     MCP --> Gateway
+    CT --> Core
     GC --> Core
     SV --> Core
     EX --> Core
@@ -122,14 +124,17 @@ Trust boundaries:
 
 **Agent integration**
 
+- `AgentGateway.create_task` — idempotent task creation with the same
+  replay/conflict semantics as execute; returns the task identity needed for
+  all subsequent operations
 - `AgentGateway.get_context` — structured, bounded context documents
 - `AgentGateway.submit_change_request` — full validation report (check matrix,
   freshness, handoff consistency); never mutates
 - `AgentGateway.execute_change_request` — idempotent execution envelope with
   replay probes, stale-context detection, and explicit handling of unknown
   commit outcomes
-- MCP server over stdio exposing exactly three tools:
-  `rsm_get_context`, `rsm_submit_change_request`,
+- MCP server over stdio exposing exactly four tools:
+  `rsm_create_task`, `rsm_get_context`, `rsm_submit_change_request`,
   `rsm_execute_change_request`
 
 ## What RSM does NOT do
@@ -250,12 +255,132 @@ mutate state.
 python -m rsm.mcp_server --db state.sqlite
 ```
 
-The server exposes exactly three tools — `rsm_get_context`,
-`rsm_submit_change_request`, `rsm_execute_change_request` — all delegating to
+The server exposes exactly four tools — `rsm_create_task`,
+`rsm_get_context`, `rsm_submit_change_request`,
+`rsm_execute_change_request` — all delegating to
 one shared `AgentGateway`. See
 [docs/rsm-mcp-execute-integration.md](docs/rsm-mcp-execute-integration.md)
 for the wire contract, including the FastMCP behavior that `dict` results are
 returned as JSON text in `content[0].text` with `structuredContent=None`.
+
+## Using RSM with MCP Clients
+
+RSM ships an optional MCP adapter (`rsm/mcp_server.py`) that exposes the agent
+gateway to any MCP-compatible client. It uses **stdio transport only**: the
+client launches the server as a local child process — there is no network
+port, and no built-in authentication or authorization. Access control remains
+the responsibility of the host application.
+
+### Prerequisites
+
+- Python 3.11 or newer (developed and tested on 3.14).
+- A clone of this repository. The core has no third-party dependencies.
+- The optional MCP SDK, installed into the same interpreter that will run the
+  server:
+
+```powershell
+# from the repository root, Windows PowerShell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements-mcp.txt   # mcp==1.30.0
+```
+
+A virtual environment is optional but recommended. Whichever interpreter you
+choose must have the `mcp` package installed.
+
+### Visual Studio Code (Windows)
+
+VS Code can launch local MCP servers defined in `.vscode/mcp.json` at the
+workspace root. Create that file inside the RSM checkout:
+
+```json
+{
+  "servers": {
+    "rsm": {
+      "type": "stdio",
+      "command": "python",
+      "args": ["-m", "rsm.mcp_server", "--db", "state.sqlite"],
+      "cwd": "C:/path/to/rsm"
+    }
+  }
+}
+```
+
+- `cwd` must point at the repository root: it makes the `rsm` package
+  importable and determines where `state.sqlite` is created (on first use;
+  the file is not covered by `.gitignore`, so point `--db` elsewhere if you
+  prefer not to keep it in the checkout).
+- `command` must resolve to an interpreter that has `mcp` installed. If
+  `python` on your `PATH` is not that interpreter, use the absolute path to
+  the virtual-environment executable instead, e.g.
+  `"command": "C:/path/to/rsm/.venv/Scripts/python.exe"`.
+- `.vscode/` is gitignored, so this configuration stays local to your
+  machine.
+
+After saving the file, VS Code detects the new server and asks for trust.
+Start or restart it via the **MCP: List Servers** command (Command Palette);
+once running, the four tools are offered to Copilot Chat like any other MCP
+tool.
+
+Newer VS Code versions also offer a Copilot-native format (`mcpServers` in
+`.mcp.json` or the user `mcp-config.json`); the `.vscode/mcp.json` format
+shown here remains supported.
+
+### Available tools
+
+| Tool | Purpose | Mutates state? |
+|---|---|---|
+| `rsm_create_task` | Creates a new task container (`schema_version`, `title`, optional `idempotency_key`). Returns the `task_id` needed for all subsequent calls; creates no items, evidence or relationships | Yes |
+| `rsm_get_context` | Returns the structured task state (current or historical point-in-time) with sequence watermarks that can serve as `based_on` in change requests | No — read-only |
+| `rsm_submit_change_request` | Optional preflight: validates a proposed change and returns a check matrix. `valid=true` means validation passed at the evaluated watermark — not approval, reservation, or execution | No — read-only |
+| `rsm_execute_change_request` | Authoritative execution: re-validates against the live state and, on success, commits the mutation through the core | Yes |
+
+Every tool takes a single `request` argument: a JSON-serialized request
+document (duplicate keys, `NaN`/`Infinity`, and non-object roots are
+rejected). Domain rejections such as `VALIDATION_ERROR`, `STALE_CONTEXT`,
+`IDEMPOTENCY_CONFLICT`, and `COMMIT_OUTCOME_UNKNOWN` are returned as
+structured data inside the response envelope — not as transport errors.
+
+Execute is idempotent per `(operation, idempotency_key)`: retries of the
+same logical operation must reuse the same key and request. `rsm_create_task`
+follows the same rule under the `(create_task, idempotency_key)` scope —
+without an explicit key a deterministic `agent:`-derived key is used, so
+retrying the identical request replays the stored result instead of
+creating a second task. On
+`COMMIT_OUTCOME_UNKNOWN` (`executed: null`), retry with the same key — never
+a new one. Approval consistency (`APPROVED_CONSISTENT`) is structural
+consistency of handoff documents, not authentication or authorization.
+
+Typical lifecycle: create a task with `rsm_create_task`, inspect it with
+`rsm_get_context`, optionally preflight a change with
+`rsm_submit_change_request`, then commit it with
+`rsm_execute_change_request`. Submit is only validation — execution
+always re-validates against the live state.
+
+### Other MCP clients
+
+Any MCP client that can spawn a local stdio process can host RSM: configure
+it to run `python -m rsm.mcp_server --db <path-to-sqlite>` with the
+repository root as the working directory, using an interpreter that has
+`mcp` installed. The wire contract is documented in
+[docs/rsm-mcp-execute-integration.md](docs/rsm-mcp-execute-integration.md).
+
+### Troubleshooting
+
+- **`ModuleNotFoundError: No module named 'rsm'`** — `cwd` is not the
+  repository root, or the server was started from another directory.
+- **`RuntimeError: ... MCP-SDK ist nicht installiert`** — the `mcp` package
+  is missing in the interpreter named by `command`; run
+  `pip install -r requirements-mcp.txt` with that interpreter.
+- **Server starts but tools never appear** — restart the server via
+  **MCP: List Servers** and confirm the trust/start prompt was accepted;
+  check that `command` resolves to the intended interpreter.
+- **Server exits immediately** — run the command manually from the repo
+  root (`python -m rsm.mcp_server --db state.sqlite`); argparse and import
+  errors print to stderr.
+- **Connection drops or garbled responses** — MCP stdio uses stdout as the
+  protocol channel. The RSM adapter itself prints nothing, but do not wrap
+  the launch in scripts or shells that write logging to stdout.
 
 ## Project status
 

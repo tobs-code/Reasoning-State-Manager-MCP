@@ -2,7 +2,9 @@
 
 Reine Transport- und Übersetzungsschicht: leitet MCP-Argumente unverändert an
 genau eine AgentGateway-Methode weiter und reicht das Ergebnis serialisiert
-zurück. Keine Fachlogik, keine Storage-Zugriffe, keine Zustandsänderungen.
+zurück. `rsm_create_task` ist die einzige Gateway-Operation ohne
+ChangeRequest-Vertrag; alle anderen Tools bilden den bestehenden
+Context-/ChangeRequest-Pfad ab. Keine Fachlogik, keine Storage-Zugriffe, keine Zustandsänderungen.
 
 Sicherheitsgrenze: stdio ist der einzige implementierte Transport. Er
 reduziert die Netzwerkangriffsfläche, ersetzt aber weder Authentifizierung
@@ -27,7 +29,7 @@ def build_server(
     *,
     limits: "ContextLimits | None" = None,
 ) -> Any:
-    """Erzeugt den MCP-Server mit genau drei RSM-Tools.
+    """Erzeugt den MCP-Server mit genau vier RSM-Tools.
 
     Args:
         manager: ReasoningStateManager für den AgentGateway.
@@ -51,6 +53,36 @@ def build_server(
 
     gateway = AgentGateway(manager, limits=limits)
     server = FastMCP("rsm")
+
+    @server.tool()
+    def rsm_create_task(request: str) -> dict:
+        """Creates a new RSM task — the container for items, evidence and relationships.
+
+        `request` is a JSON-serialized CreateTaskRequest document — a
+        single JSON object with `schema_version` (must be 1), `title`
+        (non-empty string) and an optional `idempotency_key`; duplicate
+        keys, NaN/Infinity, and non-object roots are rejected. This is a
+        persistent mutation: on success the task and its TASK_CREATED
+        event are committed atomically with the idempotency record.
+
+        Idempotency scope is `(create_task, idempotency_key)`. Without an
+        explicit key a deterministic `agent:`-derived key is used, so a
+        retry of the same logical request replays the stored result
+        instead of creating a second task; the same key with a different
+        normalized request is rejected with IDEMPOTENCY_CONFLICT.
+        Concurrent identical requests are not coalesced.
+
+        The response is an execution envelope: `executed`, `replayed`,
+        `result`, `executed_at_sequence`, `request_hash`, `operation`
+        ("CREATE_TASK"), `task_id`, `idempotency_key`, `validation`, and
+        `error`. `result` contains the created task identity (`task_id`)
+        needed for subsequent `rsm_get_context` and ChangeRequest
+        operations. Task creation only creates the empty task container —
+        it does not create Items, Evidence or Relationships. This tool
+        grants no additional authorization or authentication; all
+        validation happens in the gateway and core.
+        """
+        return gateway.create_task(request)
 
     @server.tool()
     def rsm_get_context(request: str) -> dict:
@@ -149,8 +181,8 @@ def main(argv: list[str] | None = None) -> int:
     """
     parser = argparse.ArgumentParser(
         prog="rsm-mcp",
-        description="RSM MCP-Server (stdio). Exponiert genau drei Tools: "
-        "rsm_get_context, rsm_submit_change_request und "
+        description="RSM MCP-Server (stdio). Exponiert genau vier Tools: "
+        "rsm_create_task, rsm_get_context, rsm_submit_change_request und "
         "rsm_execute_change_request.",
     )
     parser.add_argument(
