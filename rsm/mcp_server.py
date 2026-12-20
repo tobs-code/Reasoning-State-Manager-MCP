@@ -17,11 +17,20 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from rsm.agent import ContextLimits
     from rsm.core import ReasoningStateManager
+
+
+_REQUEST_CONTRACT_URI = "rsm://docs/request-contract/v1"
+_REQUEST_CONTRACT_PATH = (
+    Path(__file__).resolve().parents[1]
+    / "docs"
+    / "rsm-mcp-request-contract.md"
+)
 
 
 def build_server(
@@ -54,6 +63,20 @@ def build_server(
     gateway = AgentGateway(manager, limits=limits)
     server = FastMCP("rsm")
 
+    @server.resource(
+        _REQUEST_CONTRACT_URI,
+        name="rsm-request-contract",
+        title="RSM MCP Request Contract",
+        description=(
+            "Complete request and response contract for the four RSM MCP "
+            "tools, including request schemas, JSON examples, idempotency, "
+            "submit/execute semantics, and error codes."
+        ),
+        mime_type="text/markdown",
+    )
+    def rsm_request_contract() -> str:
+        return _REQUEST_CONTRACT_PATH.read_text(encoding="utf-8")
+
     @server.tool()
     def rsm_create_task(request: str) -> dict:
         """Creates a new RSM task — the container for items, evidence and relationships.
@@ -81,6 +104,11 @@ def build_server(
         it does not create Items, Evidence or Relationships. This tool
         grants no additional authorization or authentication; all
         validation happens in the gateway and core.
+
+        The complete request and response contract is available as the
+        read-only MCP resource `rsm://docs/request-contract/v1`. Read it
+        before constructing unfamiliar requests. Reading the resource does
+        not constitute approval or authorization.
         """
         return gateway.create_task(request)
 
@@ -108,6 +136,11 @@ def build_server(
         Read-only: a successful call never mutates persistent state,
         writes no events, and records no idempotency entries. Calling it
         is not required before submit or execute.
+
+        The complete request and response contract is available as the
+        read-only MCP resource `rsm://docs/request-contract/v1`. Read it
+        before constructing unfamiliar requests. Reading the resource does
+        not constitute approval or authorization.
         """
         return gateway.get_context(request)
 
@@ -148,6 +181,11 @@ def build_server(
         structure and performs its own current validation. Approval
         consistency (`APPROVED_CONSISTENT`) is structural consistency of
         the supplied documents, not authentication or authorization.
+
+        The complete request and response contract is available as the
+        read-only MCP resource `rsm://docs/request-contract/v1`. Read it
+        before constructing unfamiliar requests. This tool is read-only;
+        reading the resource does not constitute approval or authorization.
         """
         return gateway.submit_change_request(request)
 
@@ -190,6 +228,12 @@ def build_server(
         different gateway responses; the gateway does not offer full
         linearizability. An `executed: true` result does not necessarily
         mean this particular call performed the mutation.
+
+        The complete request and response contract is available as the
+        read-only MCP resource `rsm://docs/request-contract/v1`. Read it
+        before constructing unfamiliar requests. This tool performs fresh
+        validation and may mutate persistent state; reading the resource
+        does not constitute approval or authorization.
         """
         return gateway.execute_change_request(request)
 

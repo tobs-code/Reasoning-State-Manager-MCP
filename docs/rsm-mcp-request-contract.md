@@ -9,7 +9,9 @@ disagree, the code is authoritative and this document must be corrected.
 
 The design rationale lives in `docs/rsm-phase-8-draft.md` (§5) and
 `docs/rsm-agent-execution-architecture.md`; this file is the operational
-reference for request construction.
+reference for request construction. MCP clients can read this same document
+through the read-only resource `rsm://docs/request-contract/v1`
+(`text/markdown`).
 
 ## 1. Transport rules (all tools)
 

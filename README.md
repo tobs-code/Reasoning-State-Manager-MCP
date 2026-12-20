@@ -53,7 +53,7 @@ flowchart LR
     end
 
     subgraph Adapter["Transport adapter (optional)"]
-        MCP["MCP server (stdio)<br/>4 tools"]
+        MCP["MCP server (stdio)<br/>4 tools + contract resource"]
     end
 
     subgraph Gateway["AgentGateway"]
@@ -135,7 +135,8 @@ Trust boundaries:
   commit outcomes
 - MCP server over stdio exposing exactly four tools:
   `rsm_create_task`, `rsm_get_context`, `rsm_submit_change_request`,
-  `rsm_execute_change_request`
+  `rsm_execute_change_request`, plus one read-only resource containing the
+  complete request contract at `rsm://docs/request-contract/v1`
 
 ## What RSM does NOT do
 
@@ -178,7 +179,7 @@ The test suite verifies, among other things:
 - **Replay** — `verify_replay` consistency checked independently after every
   scenario.
 
-**Current regression:** `948 passed, 567 subtests` (`pytest tests/`, Python
+**Current regression:** `976 passed, 596 subtests` (`pytest tests/`, Python
 3.14). Crash tests cover the `ADD_ITEM` operation as the representative
 mutation path; other operations share the same transaction machinery.
 
@@ -258,7 +259,10 @@ python -m rsm.mcp_server --db state.sqlite
 The server exposes exactly four tools — `rsm_create_task`,
 `rsm_get_context`, `rsm_submit_change_request`,
 `rsm_execute_change_request` — all delegating to
-one shared `AgentGateway`. See
+one shared `AgentGateway`. It also exposes the complete request contract as
+the read-only MCP resource `rsm://docs/request-contract/v1` (`text/markdown`).
+MCP clients can discover it through `resources/list` and retrieve the full
+Markdown document through `resources/read`. See
 [docs/rsm-mcp-execute-integration.md](docs/rsm-mcp-execute-integration.md)
 for the wire contract, including the FastMCP behavior that `dict` results are
 returned as JSON text in `content[0].text` with `structuredContent=None`.
@@ -340,10 +344,14 @@ document (duplicate keys, `NaN`/`Infinity`, and non-object roots are
 rejected). The full request contract — envelope fields, per-operation
 `fields` tables, JSON examples, idempotency, `based_on`, and error codes —
 is documented in
-[docs/rsm-mcp-request-contract.md](docs/rsm-mcp-request-contract.md).
-Domain rejections such as `VALIDATION_ERROR`, `STALE_CONTEXT`,
-`IDEMPOTENCY_CONFLICT`, and `COMMIT_OUTCOME_UNKNOWN` are returned as
-structured data inside the response envelope — not as transport errors.
+[docs/rsm-mcp-request-contract.md](docs/rsm-mcp-request-contract.md) and
+exposed read-only to MCP clients as the resource
+`rsm://docs/request-contract/v1` with MIME type `text/markdown`. Clients can
+discover it via `resources/list` and read it via `resources/read`; reading it
+does not constitute approval or authorization. Domain rejections such as
+`VALIDATION_ERROR`, `STALE_CONTEXT`, `IDEMPOTENCY_CONFLICT`, and
+`COMMIT_OUTCOME_UNKNOWN` are returned as structured data inside the response
+envelope — not as transport errors.
 
 Execute is idempotent per `(operation, idempotency_key)`: retries of the
 same logical operation must reuse the same key and request. `rsm_create_task`

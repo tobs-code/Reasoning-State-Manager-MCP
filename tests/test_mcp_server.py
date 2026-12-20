@@ -23,10 +23,20 @@ from unittest.mock import patch
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.server.fastmcp.exceptions import ToolError
+from mcp.types import TextResourceContents
+from pydantic import AnyUrl
 
 from rsm import ReasoningStateManager, SQLiteStore
 from rsm.agent import AgentGateway
 from rsm.mcp_server import build_server
+
+
+REQUEST_CONTRACT_URI = "rsm://docs/request-contract/v1"
+REQUEST_CONTRACT_PATH = (
+    Path(__file__).resolve().parent.parent
+    / "docs"
+    / "rsm-mcp-request-contract.md"
+)
 
 
 class FixedClock:
@@ -98,6 +108,15 @@ class MCPServerTests(unittest.TestCase):
             self._idempotency_count(),
         )
 
+    def _read_contract_resource(self) -> str:
+        contents = list(
+            asyncio.run(self.server.read_resource(REQUEST_CONTRACT_URI))
+        )
+        self.assertEqual(len(contents), 1)
+        self.assertEqual(contents[0].mime_type, "text/markdown")
+        self.assertIsInstance(contents[0].content, str)
+        return contents[0].content
+
     # -- tests -----------------------------------------------------------
 
     def test_tool_inventory_exactly_four(self):
@@ -120,8 +139,11 @@ class MCPServerTests(unittest.TestCase):
             )
         prompts = asyncio.run(self.server.list_prompts())
         resources = asyncio.run(self.server.list_resources())
+        templates = asyncio.run(self.server.list_resource_templates())
         self.assertEqual(prompts, [])
-        self.assertEqual(resources, [])
+        self.assertEqual(templates, [])
+        self.assertEqual(len(resources), 1)
+        self.assertEqual(str(resources[0].uri), REQUEST_CONTRACT_URI)
 
     def test_tool_descriptions_publish_english_contract(self):
         """Die publizierten Tool-Descriptions (FastMCP list_tools) sind
@@ -144,6 +166,18 @@ class MCPServerTests(unittest.TestCase):
             # Englisch: keine deutschen Funktionswörter.
             for german in ("und ", "der ", "die ", "das ", "ist ", "für "):
                 self.assertNotIn(german, desc.lower(), (name, german))
+            desc_lower = " ".join(desc.lower().split())
+            self.assertIn(REQUEST_CONTRACT_URI, desc)
+            self.assertIn(
+                "complete request and response contract",
+                desc_lower,
+                name,
+            )
+            self.assertIn(
+                "does not constitute approval or authorization",
+                desc_lower,
+                name,
+            )
 
         crt = tools["rsm_create_task"].description.lower()
         self.assertIn("persistent mutation", crt)
@@ -180,6 +214,50 @@ class MCPServerTests(unittest.TestCase):
         self.assertIn("canonical", exe)
         self.assertIn("does not mean the mutation", exe)
         self.assertIn("linearizab", exe)
+
+    def test_request_contract_resource_is_static_and_read_only(self):
+        before = self._persistent_state()
+        resources = asyncio.run(self.server.list_resources())
+        self.assertEqual(len(resources), 1)
+        resource = resources[0]
+        self.assertEqual(str(resource.uri), REQUEST_CONTRACT_URI)
+        self.assertEqual(resource.name, "rsm-request-contract")
+        self.assertEqual(resource.mimeType, "text/markdown")
+        templates = asyncio.run(self.server.list_resource_templates())
+        self.assertEqual(templates, [])
+
+        text = self._read_contract_resource()
+        expected = REQUEST_CONTRACT_PATH.read_text(encoding="utf-8")
+        self.assertEqual(text, expected)
+        self.assertEqual(self._persistent_state(), before)
+
+    def test_request_contract_resource_contains_contract_sections(self):
+        text = self._read_contract_resource()
+        for section in (
+            "CreateTaskRequest",
+            "ContextRequest",
+            "ChangeRequest",
+            "ADD_ITEM",
+            "ADD_EVIDENCE",
+            "LINK_EVIDENCE",
+            "CREATE_RELATIONSHIP",
+            "CHANGE_RELATIONSHIP",
+            "REVOKE_RELATIONSHIP",
+            "TRANSITION_ITEM",
+            "Submit vs. Execute",
+            "Idempotency",
+            "Error codes",
+        ):
+            self.assertIn(section, text)
+
+    def test_request_contract_resource_has_no_arbitrary_uri_access(self):
+        for uri in (
+            "rsm://docs/other",
+            "file:///docs/rsm-mcp-request-contract.md",
+        ):
+            with self.subTest(uri=uri):
+                with self.assertRaises(ValueError):
+                    asyncio.run(self.server.read_resource(uri))
 
     def test_get_context_uses_gateway(self):
         doc = self._context_request()
@@ -714,6 +792,98 @@ class MCPStdioIntegrationTests(unittest.TestCase):
                     return names, results
 
         return asyncio.run(session())
+
+    def _run_resource_session(self, db_path: Path):
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(self.REPO_ROOT)
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "rsm.mcp_server", "--db", str(db_path)],
+            env=env,
+            cwd=str(db_path.parent),
+        )
+
+        async def session():
+            async with stdio_client(params) as (read, write):
+                async with ClientSession(read, write) as session_:
+                    await session_.initialize()
+                    resources = await session_.list_resources()
+                    templates = await session_.list_resource_templates()
+                    contract = await session_.read_resource(
+                        AnyUrl(REQUEST_CONTRACT_URI)
+                    )
+                    tools = await session_.list_tools()
+                    return resources, templates, contract, tools
+
+        return asyncio.run(session())
+
+    def test_stdio_resource_discovery_and_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "rsm.db"
+            store = SQLiteStore(str(db_path))
+            try:
+                rsm = ReasoningStateManager(store, FixedClock())
+                task = rsm.create_task(
+                    idempotency_key="resource-task", title="resource"
+                )
+                task_id = task["task_id"]
+                events_before = len(rsm.get_events(task_id=task_id))
+                snapshot_before = rsm.get_snapshot(task_id=task_id)
+                idempotency_before = store.connection.execute(
+                    "SELECT COUNT(*) c FROM idempotency_records"
+                ).fetchone()["c"]
+            finally:
+                store.close()
+
+            resources, templates, contract, tools = (
+                self._run_resource_session(db_path)
+            )
+
+            self.assertEqual(len(resources.resources), 1)
+            resource = resources.resources[0]
+            self.assertEqual(str(resource.uri), REQUEST_CONTRACT_URI)
+            self.assertEqual(resource.mimeType, "text/markdown")
+            self.assertEqual(templates.resourceTemplates, [])
+            self.assertEqual(
+                sorted(tool.name for tool in tools.tools),
+                [
+                    "rsm_create_task",
+                    "rsm_execute_change_request",
+                    "rsm_get_context",
+                    "rsm_submit_change_request",
+                ],
+            )
+
+            self.assertEqual(len(contract.contents), 1)
+            content = contract.contents[0]
+            self.assertIsInstance(content, TextResourceContents)
+            self.assertEqual(str(content.uri), REQUEST_CONTRACT_URI)
+            self.assertEqual(content.mimeType, "text/markdown")
+            self.assertEqual(
+                content.text,
+                REQUEST_CONTRACT_PATH.read_text(encoding="utf-8"),
+            )
+
+            store2 = SQLiteStore(str(db_path))
+            try:
+                rsm2 = ReasoningStateManager(store2, FixedClock())
+                events_after = rsm2.get_events(task_id=task_id)
+                snapshot_after = rsm2.get_snapshot(task_id=task_id)
+                idempotency_after = store2.connection.execute(
+                    "SELECT COUNT(*) c FROM idempotency_records"
+                ).fetchone()["c"]
+                self.assertEqual(len(events_after), events_before)
+                self.assertEqual(
+                    snapshot_after.task["last_event_seq"],
+                    snapshot_before.task["last_event_seq"],
+                )
+                self.assertEqual(
+                    len(snapshot_after.items), len(snapshot_before.items)
+                )
+                self.assertEqual(idempotency_after, idempotency_before)
+                self.assertTrue(rsm2.verify_replay(task_id=task_id).consistent)
+            finally:
+                store2.close()
 
     def test_stdio_execute_full_path_with_independent_db_check(self):
         with tempfile.TemporaryDirectory() as tmp:
