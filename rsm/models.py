@@ -203,6 +203,22 @@ class ReplayResult:
     consistent: bool
 
 
+class ReplayRecord(NamedTuple):
+    """Read-only Ergebnis der Core-Idempotenz-Replay-Probe (Schritt 2).
+
+    ``response`` ist die unverändert gespeicherte Core-Response-Entity.
+    ``executed_at_sequence`` ist ``None``, solange Records keinen
+    versionierten Response-Wrapper tragen (Legacy-Format); die
+    Wrapper-Auswertung ist Aufgabe eines späteren Implementierungsschritts.
+    """
+
+    operation: str
+    key: str
+    request_hash: str
+    response: dict[str, Any]
+    executed_at_sequence: int | None = None
+
+
 @dataclass(frozen=True)
 class ConflictAnalysisInput:
     """Isolierte, flache Analyse-Eingabe für eine externe Konfliktregel.

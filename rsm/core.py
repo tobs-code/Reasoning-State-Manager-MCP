@@ -30,7 +30,7 @@ from .models import (AnalysisResult, ContextEvent, ContextEvidence, ContextHisto
                      ContextItemEvidence, ContextObject, ContextProvenance,
                      ContextRelationship, ContextSnapshot, ContextTask,
                      ConflictReport, DependencyResult, HistoricalContextObject,
-                     ImpactResult, ItemStatus, ItemType, RelationshipType, ReplayResult,
+                     ImpactResult, ItemStatus, ItemType, RelationshipType, ReplayRecord, ReplayResult,
                      Snapshot, TransitionProposal)
 from .transitions import FINAL_REQUIRING_SUPPORT, validate_transition
 from .traversal import traverse
@@ -653,6 +653,25 @@ class ReasoningStateManager:
             payload = {"schema_version": 1, "item": item, "previous_status": row["status"], "previous_version": row["version"], "reason": reason.strip(), "evidence_refs": list(refs), "task": task_projection}
             self._insert_event(conn, task["task_id"], seq, "ITEM", item_id, "ITEM_TRANSITIONED", reason.strip(), payload, now, row["status"], target_status, row["version"], new_version, refs)
             return self._save(conn, "apply_transition", idempotency_key, request, item)
+
+    def idempotent_replay(self, *, operation: str, idempotency_key: str, request: Mapping[str, Any]) -> ReplayRecord | None:
+        """Read-only Idempotenz-Probe (Implementierungsschritt 2).
+
+        Sucht den Idempotenz-Record zu ``(operation, idempotency_key)`` in
+        einer consistenten Read-Transaktion und vergleicht den Request-Hash
+        mit ``_request_hash(request)`` — derselben Identität wie
+        ``_idempotent``/``_save``. ``request`` ist das fertige
+        Builder-Output-Dict; die Probe normalisiert nicht erneut.
+
+        Rückgabe: ``ReplayRecord`` bei vorhandenem Record mit identischem
+        Request, ``None`` bei fehlendem Record, ``IdempotencyConflict`` bei
+        abweichendem Request-Hash. Storage- und Integritätsfehler
+        propagieren unverändert. Die Probe ist read-only und ersetzt nicht
+        die atomare Idempotenzkontrolle in den Mutationsmethoden.
+        """
+        self._require_key(idempotency_key)
+        with self.store._read_transaction() as conn:
+            return self._idempotent_record(conn, operation, idempotency_key, request)
 
     # ------------------------------------------------------------------
     # Phase 8 — read-only Change-Validierung (Rev. 1.5, §3.3/D8-2)
@@ -1440,13 +1459,18 @@ class ReasoningStateManager:
         actor = ReasoningStateManager._relationship_text(actor, "actor", 128)
         return {"relationship_id": relationship_id, "expected_version": expected_version, "reason": reason, "actor": actor}
 
-    def _idempotent(self, conn: sqlite3.Connection, operation: str, key: str, request: Any) -> dict[str, Any] | None:
+    def _idempotent_record(self, conn: sqlite3.Connection, operation: str, key: str, request: Any) -> ReplayRecord | None:
         row = conn.execute("SELECT request_hash, response_json FROM idempotency_records WHERE operation = ? AND idempotency_key = ?", (operation, key)).fetchone()
         if row is None:
             return None
-        if row["request_hash"] != _request_hash(request):
+        hash_value = _request_hash(request)
+        if row["request_hash"] != hash_value:
             raise IdempotencyConflict(f"key already used for a different {operation} request")
-        return _loads(row["response_json"])
+        return ReplayRecord(operation=operation, key=key, request_hash=hash_value, response=_loads(row["response_json"]))
+
+    def _idempotent(self, conn: sqlite3.Connection, operation: str, key: str, request: Any) -> dict[str, Any] | None:
+        record = self._idempotent_record(conn, operation, key, request)
+        return None if record is None else record.response
 
     def _save(self, conn: sqlite3.Connection, operation: str, key: str, request: Any, response: dict[str, Any]) -> dict[str, Any]:
         conn.execute("INSERT INTO idempotency_records VALUES (?, ?, ?, ?, ?)", (operation, key, _request_hash(request), _json(response), iso_now(self.clock)))
