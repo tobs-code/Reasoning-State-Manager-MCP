@@ -1,17 +1,22 @@
-"""Phase 8 — AgentGateway: read-only Validierungs- und Kontext-Fassade.
+"""Phase 8 — AgentGateway: Validierungs-, Kontext- und Execute-Fassade.
 
 Der Gateway orchestriert bestehende Core-Fassaden und implementiert keine
 zweite Geschäftslogik. Verbindliche Grenzen (docs/rsm-phase-8-draft.md
-Rev. 1.5, §3.1):
+Rev. 1.5, §3.1; docs/rsm-agent-execution-architecture.md Rev. 4):
 
-- keine Core-Schreibmethoden, keine Storage-/DB-Zugriffe, keine Transaktionen,
-  keine Events, keine Idempotency-Records, kein ``manager.store``;
+- ``get_context``/``submit_change_request``: read-only, keine Storage-/
+  DB-Schreibzugriffe, keine Transaktionen, keine Events, keine
+  Idempotency-Records;
+- ``execute_change_request``: kontrollierte Mutation ausschließlich über
+  die öffentlichen Core-Methoden mit Idempotenzklammer (Probe 1 →
+  Gate-Region → Core-Aufruf → Read-Back); der Gateway mutiert nie direkt;
 - ``validate_change`` bleibt read-only und ist die einzige semantische
   Validierungsinstanz;
 - der optionale Handoff ist eine strukturelle Konsistenzprüfung
   (``APPROVED_CONSISTENT`` ist keine Autorisierung, P0-1/D8-14);
 - alle öffentlichen Methoden geben JSON-fähige ``dict``-Dokumente zurück
-  (Ergebnis oder ``RequestError``); der Transport serialisiert.
+  (Ergebnis oder ``RequestError``/Execute-Envelope); der Transport
+  serialisiert.
 """
 
 from __future__ import annotations
@@ -28,6 +33,8 @@ from rsm.approval import validate_approved_proposal
 from rsm.canonical import canonical_json, request_hash
 from rsm.core import ReasoningStateManager
 from rsm.errors import (
+    CrossTaskReferenceError,
+    IdempotencyConflict,
     IntegrityViolation,
     InvalidRelationshipChange,
     InvalidTransition,
@@ -273,6 +280,12 @@ _VALIDATION_CONTRACT_VERSIONS = {
     "error_codes": 1,
 }
 
+_EXECUTION_CONTRACT_VERSIONS = {
+    "change_request": 1,
+    "execution": 1,
+    "error_codes": 1,
+}
+
 _CONTEXT_NOTE = (
     "Struktur, IDs, Versionen und Status sind RSM-Projektionsdaten; NUR freie "
     "Inhaltsfelder (item.content, evidence.content, reason, provenance-Werte, "
@@ -311,7 +324,15 @@ _CONTEXT_ID_DOMAIN_JSON = canonical_json(_CONTEXT_ID_DOMAIN)
 
 
 class AgentGateway:
-    """Read + Validate Facade für externe Agenten. Führt niemals Mutationen aus."""
+    """Validierungs- und Ausführungs-Fassade für externe Agenten.
+
+    ``get_context`` und ``submit_change_request`` bleiben read-only.
+    ``execute_change_request`` orchestriert ausschließlich die autoritativen
+    Core-Schreibmethoden innerhalb der Idempotenzklammer
+    (docs/rsm-agent-execution-architecture.md §4.5): Probe → Gates →
+    Core-Aufruf mit Probe 2 auf jedem Abbruchpfad → Read-Back. Der Gateway
+    implementiert keine eigene Mutation und keine zweite Idempotenzschicht.
+    """
 
     def __init__(
         self,
@@ -358,6 +379,22 @@ class AgentGateway:
             return _error_document("VALIDATION_ERROR", str(exc))
         except Exception:
             return _error_document(
+                "INTERNAL_ERROR", "internal error", {"internal": True}
+            )
+
+    def execute_change_request(self, request: Mapping | str | bytes) -> dict[str, Any]:
+        try:
+            return self._execute_change_request(request)
+        except _Reject as exc:
+            return _execute_error_document(exc.code, str(exc), exc.details)
+        except RequestTooLarge as exc:
+            return _execute_error_document("REQUEST_TOO_LARGE", str(exc))
+        except ContextTooLarge as exc:
+            return _execute_error_document("CONTEXT_TOO_LARGE", str(exc))
+        except ValidationError as exc:
+            return _execute_error_document("VALIDATION_ERROR", str(exc))
+        except Exception:
+            return _execute_error_document(
                 "INTERNAL_ERROR", "internal error", {"internal": True}
             )
 
@@ -646,6 +683,384 @@ class AgentGateway:
             "handoff_result": handoff_result,
         }
         return result
+
+    # ------------------------------------------------------------------
+    # execute_change_request — Idempotenzklammer (Architektur §4.5)
+    # ------------------------------------------------------------------
+
+    def _execute_change_request(self, request: Mapping | str | bytes) -> dict[str, Any]:
+        document_in = self._parse_input(request)
+        req = self._validate_change_request(document_in)
+        key = _resolve_idempotency_key(req)
+        operation = _CORE_METHOD[req["operation"]]
+        core_fields = _derive_core_fields(req)
+        core_params = dict(core_fields)
+        core_request = ReasoningStateManager._core_request(operation, core_params)
+
+        doc = _execute_response()
+        doc["request_hash"] = request_hash(_canonical_request(req))
+        doc["operation"] = req["operation"]
+        doc["task_id"] = req["task_id"]
+        doc["idempotency_key"] = key
+
+        # PROBE 1 — vor jeder state-abhängigen Beschaffung.
+        status, payload = self._idempotent_probe(operation, key, core_request)
+        if status == "REPLAY_FOUND":
+            doc["replayed"] = True
+            doc["result"] = payload.response
+            doc["executed_at_sequence"] = payload.executed_at_sequence
+            return doc
+        if status == "CONFLICT":
+            doc["error"] = _execute_error_payload(
+                "IDEMPOTENCY_CONFLICT", str(payload), {}
+            )
+            return doc
+        if status == "PROBE_FAILED":
+            reject = _probe_failed_reject(payload)
+            doc["error"] = _execute_error_payload(
+                reject.code, str(reject), reject.details
+            )
+            return doc
+
+        # NO_REPLAY → Gate-Region in einem Fehlerbereich; jeder Abbruch
+        # (Ablehnung, Return, Exception) läuft über _gate_abort_response →
+        # Probe 2 mit identischen Parametern.
+        gate_ctx: dict[str, Any] = {"evaluated_at": None, "validation": None}
+        try:
+            reject = self._evaluate_execute_gates(req, core_fields, gate_ctx)
+        except Exception as exc:
+            return self._gate_abort_response(
+                doc, operation, key, core_request, gate_ctx, exc=exc
+            )
+        if reject is not None:
+            return self._gate_abort_response(
+                doc, operation, key, core_request, gate_ctx, reject=reject
+            )
+
+        # Core-Aufruf — autoritativ; bei jeder Exception Probe 2' (§4.1.5).
+        try:
+            getattr(self._manager, operation)(
+                idempotency_key=key, **core_params
+            )
+        except Exception as exc:
+            return self._after_core_exception(
+                doc, operation, key, core_request, gate_ctx, exc
+            )
+        return self._post_commit_response(
+            doc, operation, key, core_request, gate_ctx
+        )
+
+    def _evaluate_execute_gates(
+        self,
+        req: dict[str, Any],
+        core_fields: dict[str, Any],
+        gate_ctx: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Gate-Region (§4.5 Schritt 2): Snapshot, ``based_on`` (§6),
+        Check-Matrix, Handoff. Schreibt ``evaluated_at``/``validation``
+        nach ``gate_ctx``; liefert bei Ablehnung einen Reject-Deskriptor,
+        bei Erfolg ``None``. Exceptions propagieren an den Aufrufer
+        (Probe-2-Pfad)."""
+        snapshot = self._manager.get_snapshot(req["task_id"])
+        if not isinstance(snapshot, Snapshot):
+            raise _Reject(
+                "INTERNAL_ERROR", "snapshot is not a Snapshot", {"internal": True}
+            )
+        evaluated_at = snapshot.task.get("last_event_seq")
+        if type(evaluated_at) is not int:
+            raise _Reject(
+                "INTERNAL_ERROR", "snapshot watermark is invalid", {"internal": True}
+            )
+        gate_ctx["evaluated_at"] = evaluated_at
+
+        based_on = req.get("based_on")
+        # §6: nur sequence == Watermark ist zulässig — für SNAPSHOT/CONTEXT
+        # die aktuelle Referenz (B), für HISTORICAL der Watermark-Fall (B′);
+        # alles andere (STALE/INVALID) ist STALE_CONTEXT.
+        based_on_violation = (
+            based_on is not None and based_on["sequence"] != evaluated_at
+        )
+
+        freshness, freshness_result = _freshness(
+            based_on["kind"] if based_on else None,
+            based_on["sequence"] if based_on else None,
+            evaluated_at,
+        )
+        context_ref_result = (
+            ("NOT_VERIFIABLE", "context_id ist deklarativ; kein Context-Store, "
+             "kein Originaldokument zur inhaltlichen Prüfung")
+            if based_on and based_on.get("context_id") is not None
+            else ("NOT_APPLICABLE", "kein based_on.context_id")
+        )
+
+        core_ok = True
+        core_failure: tuple[str, str, str] | None = None
+        try:
+            self._manager.validate_change(
+                task_id=req["task_id"],
+                operation=req["operation"],
+                fields=core_fields,
+                snapshot=snapshot,
+            )
+        except Exception as exc:
+            mapped = _map_core_exception(exc)
+            if mapped is None:
+                raise
+            core_ok = False
+            core_failure = mapped
+
+        handoff = req.get("handoff")
+        handoff_state: str | None = None
+        handoff_result: str | None = None
+        handoff_error_code: str | None = None
+        handoff_detail = ""
+        if handoff is not None:
+            if not core_ok:
+                handoff_state = "not_verifiable"
+            else:
+                proposal, approval = _parse_handoff_documents(
+                    handoff, req["fields"]
+                )
+                try:
+                    validate_approved_proposal(
+                        approval=approval,
+                        proposal=proposal,
+                        snapshot=snapshot,
+                    )
+                    handoff_state = "pass"
+                    handoff_result = "APPROVED_CONSISTENT"
+                    handoff_detail = "approval documents are structurally consistent"
+                except Exception as exc:
+                    handoff_state = "fail"
+                    handoff_result = "REJECTED"
+                    handoff_error_code = _HANDOFF_ERROR_CODES.get(
+                        type(exc), "VALIDATION_ERROR"
+                    )
+                    handoff_detail = str(exc) or type(exc).__name__
+
+        checks = _build_checks(
+            operation=req["operation"],
+            core_ok=core_ok,
+            core_failure=core_failure,
+            handoff_state=handoff_state,
+            handoff_error_code=handoff_error_code,
+            handoff_detail=handoff_detail,
+            freshness_result=freshness_result,
+            freshness_detail=_freshness_detail(freshness),
+            context_ref_result=context_ref_result,
+        )
+        valid = all(check["result"] != "FAIL" for check in checks)
+        gate_ctx["validation"] = {
+            "checks": checks,
+            "valid": valid,
+            "handoff_result": handoff_result,
+        }
+
+        if based_on_violation:
+            return {
+                "code": "STALE_CONTEXT",
+                "message": "based_on sequence does not match the task watermark",
+                "details": {"current_sequence": evaluated_at},
+            }
+        if handoff_state == "fail":
+            return {
+                "code": handoff_error_code or "VALIDATION_ERROR",
+                "message": handoff_detail or "handoff rejected",
+                "details": {},
+            }
+        if not valid:
+            first_fail = next(
+                (c for c in checks if c["result"] == "FAIL"), None
+            )
+            details: dict[str, Any] = {}
+            if first_fail is not None:
+                details = {
+                    "check": first_fail["check"],
+                    "error_code": first_fail["error_code"],
+                }
+            return {
+                "code": "VALIDATION_FAILED",
+                "message": "change request failed gateway validation",
+                "details": details,
+            }
+        return None
+
+    def _idempotent_probe(
+        self, operation: str, key: str, core_request: dict[str, Any]
+    ) -> tuple[str, Any]:
+        """Dreiwert-Ergebnis der Replay-Probe (§4.5): ``REPLAY_FOUND`` /
+        ``NO_REPLAY`` / ``PROBE_FAILED``; ``CONFLICT`` ist ein eigener
+        Status und wird niemals als ``NO_REPLAY`` oder ``PROBE_FAILED``
+        behandelt."""
+        try:
+            rec = self._manager.idempotent_replay(
+                operation=operation,
+                idempotency_key=key,
+                request=core_request,
+            )
+        except IdempotencyConflict as exc:
+            return "CONFLICT", exc
+        except Exception as exc:
+            return "PROBE_FAILED", exc
+        if rec is None:
+            return "NO_REPLAY", None
+        return "REPLAY_FOUND", rec
+
+    def _gate_abort_response(
+        self,
+        doc: dict[str, Any],
+        operation: str,
+        key: str,
+        core_request: dict[str, Any],
+        gate_ctx: dict[str, Any],
+        *,
+        reject: dict[str, Any] | None = None,
+        exc: Exception | None = None,
+    ) -> dict[str, Any]:
+        """Probe 2 für jeden Abbruch zwischen Probe 1 und Core-Aufruf
+        (§4.5): REPLAY_FOUND → Replay-Antwort; CONFLICT →
+        IDEMPOTENCY_CONFLICT; PROBE_FAILED → Storage-Fehler **statt** des
+        Gate-Fehlers; NO_REPLAY → ursprüngliche Ablehnung/Exception."""
+        _apply_gate_context(doc, gate_ctx)
+        status, payload = self._idempotent_probe(operation, key, core_request)
+        if status == "REPLAY_FOUND":
+            doc["replayed"] = True
+            doc["result"] = payload.response
+            doc["executed_at_sequence"] = payload.executed_at_sequence
+            return doc
+        if status == "CONFLICT":
+            doc["error"] = _execute_error_payload(
+                "IDEMPOTENCY_CONFLICT", str(payload), {}
+            )
+            return doc
+        if status == "PROBE_FAILED":
+            probe_reject = _probe_failed_reject(payload)
+            doc["error"] = _execute_error_payload(
+                probe_reject.code, str(probe_reject), probe_reject.details
+            )
+            return doc
+        if reject is not None:
+            doc["error"] = _execute_error_payload(
+                reject["code"], reject["message"], reject["details"]
+            )
+            return doc
+        if isinstance(exc, _Reject):
+            doc["error"] = _execute_error_payload(
+                exc.code, str(exc), exc.details
+            )
+            return doc
+        mapped = _map_storage_error(exc)
+        if isinstance(mapped, _Reject):
+            doc["error"] = _execute_error_payload(
+                mapped.code, str(mapped), mapped.details
+            )
+        else:
+            doc["error"] = _execute_error_payload(
+                "INTERNAL_ERROR", "internal error", {"internal": True}
+            )
+        return doc
+
+    def _after_core_exception(
+        self,
+        doc: dict[str, Any],
+        operation: str,
+        key: str,
+        core_request: dict[str, Any],
+        gate_ctx: dict[str, Any],
+        exc: Exception,
+    ) -> dict[str, Any]:
+        """§4.1.5: Jede Core-Call-Exception → Probe 2 mit identischen
+        Parametern. ``PROBE_FAILED`` bedeutet unbekannter Commit-Ausgang
+        → ``COMMIT_OUTCOME_UNKNOWN`` mit ``executed:null``; niemals eine
+        erneute Mutation innerhalb dieses Aufrufs."""
+        _apply_gate_context(doc, gate_ctx)
+        status, payload = self._idempotent_probe(operation, key, core_request)
+        if status == "REPLAY_FOUND":
+            doc["replayed"] = True
+            doc["result"] = payload.response
+            doc["executed_at_sequence"] = payload.executed_at_sequence
+            return doc
+        if status == "CONFLICT":
+            doc["error"] = _execute_error_payload(
+                "IDEMPOTENCY_CONFLICT", str(payload), {}
+            )
+            return doc
+        if status == "PROBE_FAILED":
+            doc["executed"] = None
+            doc["error"] = {
+                "code": "COMMIT_OUTCOME_UNKNOWN",
+                "message": "core call failed and the commit outcome is unknown",
+                "details": {
+                    "operation": operation,
+                    "idempotency_key": key,
+                    "commit_state": "unknown",
+                    "retry": (
+                        "repeat with same idempotency_key and identical "
+                        "request — do NOT use a new key"
+                    ),
+                },
+            }
+            return doc
+        mapped = _map_execute_core_exception(exc)
+        doc["error"] = _execute_error_payload(
+            mapped.code, str(mapped), mapped.details
+        )
+        return doc
+
+    def _post_commit_response(
+        self,
+        doc: dict[str, Any],
+        operation: str,
+        key: str,
+        core_request: dict[str, Any],
+        gate_ctx: dict[str, Any],
+    ) -> dict[str, Any]:
+        """§4.1.3/§4.1.4: Read-Back nach bestätigtem Core-Commit.
+        ``result``/``executed_at_sequence`` stammen aus dem Record
+        (byte-identisch zur ``response_json``-Entity). Fehler hier sind
+        Post-Commit-Fehler — niemals Gate-Fehler oder ``NO_REPLAY``."""
+        _apply_gate_context(doc, gate_ctx)
+        try:
+            rec = self._manager.idempotent_replay(
+                operation=operation,
+                idempotency_key=key,
+                request=core_request,
+            )
+        except (IdempotencyConflict, IntegrityViolation) as exc:
+            doc["executed"] = True
+            doc["error"] = _execute_error_payload(
+                "INTEGRITY_VIOLATION",
+                str(exc) or "stored idempotency record is not usable",
+                {"post_commit": True},
+            )
+            return doc
+        except Exception as exc:
+            doc["executed"] = True
+            doc["error"] = _execute_error_payload(
+                "POST_COMMIT_RESULT_UNAVAILABLE",
+                str(exc) or "stored result could not be read back",
+                {
+                    "operation": operation,
+                    "idempotency_key": key,
+                    "committed": True,
+                    "retry": (
+                        "repeat with same idempotency_key and identical request"
+                    ),
+                },
+            )
+            return doc
+        if rec is None:
+            doc["executed"] = True
+            doc["error"] = _execute_error_payload(
+                "INTEGRITY_VIOLATION",
+                "idempotency record missing after committed mutation",
+                {"post_commit": True},
+            )
+            return doc
+        doc["executed"] = True
+        doc["result"] = rec.response
+        doc["executed_at_sequence"] = rec.executed_at_sequence
+        return doc
 
     # ------------------------------------------------------------------
     # Parsing (Pfad A: str/bytes, Pfad B/C: Mapping)
@@ -1491,6 +1906,105 @@ def _error_document(
     if details:
         document["error"]["details"] = details
     return document
+
+
+# ---------------------------------------------------------------------------
+# Execute-Envelope (§3 Response-Vertrag)
+# ---------------------------------------------------------------------------
+
+
+def _execute_response() -> dict[str, Any]:
+    """Basis-Envelope für ``execute_change_request``: alle Felder explizit
+    gesetzt, nicht ableitbare Werte ``null`` (nie weggelassen)."""
+    return {
+        "schema_version": 1,
+        "contract_versions": dict(_EXECUTION_CONTRACT_VERSIONS),
+        "validation_id": None,
+        "request_hash": None,
+        "operation": None,
+        "task_id": None,
+        "executed": False,
+        "replayed": False,
+        "idempotency_key": None,
+        "evaluated_at_sequence": None,
+        "executed_at_sequence": None,
+        "result": None,
+        "validation": None,
+        "error": None,
+    }
+
+
+def _execute_error_payload(
+    code: str, message: str, details: dict[str, Any] | None
+) -> dict[str, Any]:
+    return {"code": code, "message": message, "details": details or {}}
+
+
+def _execute_error_document(
+    code: str, message: str, details: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Envelope für Fehler vor der Request-Validierung (Fall 7):
+    Identitätsfelder bleiben ``null``."""
+    doc = _execute_response()
+    doc["error"] = _execute_error_payload(code, message, details)
+    return doc
+
+
+def _apply_gate_context(doc: dict[str, Any], gate_ctx: dict[str, Any]) -> None:
+    """Übernimmt Gate-Kontext (Watermark, Check-Matrix) in die Envelope
+    und leitet ``validation_id`` ab — nur wenn die Gate-Region einen
+    Watermark geliefert hat."""
+    evaluated_at = gate_ctx.get("evaluated_at")
+    if evaluated_at is not None:
+        doc["evaluated_at_sequence"] = evaluated_at
+        doc["validation_id"] = "validation:" + request_hash(
+            {
+                "domain": "rsm.phase8.validation_id.v1",
+                "request_hash": doc["request_hash"],
+                "evaluated_at_sequence": evaluated_at,
+                "contract_versions": dict(_EXECUTION_CONTRACT_VERSIONS),
+            }
+        )
+    if gate_ctx.get("validation") is not None:
+        doc["validation"] = gate_ctx["validation"]
+
+
+def _probe_failed_reject(exc: Exception) -> _Reject:
+    """OQ-4: ``PROBE_FAILED`` → strukturierter Storage-Fehler.
+    ``IntegrityViolation``/unerwartete Exceptions → ``INTERNAL_ERROR``;
+    ``IdempotencyConflict`` wird separat als ``CONFLICT`` gefangen."""
+    if isinstance(exc, StorageBusy):
+        return _Reject("STORAGE_BUSY", str(exc) or "storage busy")
+    if isinstance(exc, StorageError):
+        return _Reject("STORAGE_ERROR", str(exc) or "storage error")
+    return _Reject("INTERNAL_ERROR", "internal error", {"internal": True})
+
+
+def _map_execute_core_exception(exc: Exception) -> _Reject:
+    """Core-Fehler nach ``NO_REPLAY`` (Fall 8) → Gateway-``error.code``.
+    ``_CORE_EXCEPTION_MAP`` wird wiederverwendet; ``TASK_NOT_FOUND``,
+    ``CROSS_TASK_REFERENCE`` und ``IDEMPOTENCY_CONFLICT`` ergänzen die
+    Core-spezifischen Fälle."""
+    for exc_type, (_check, code) in _CORE_EXCEPTION_MAP.items():
+        if isinstance(exc, exc_type):
+            return _Reject(code, str(exc) or code)
+    if isinstance(exc, TaskNotFound):
+        return _Reject("TASK_NOT_FOUND", str(exc) or "task not found")
+    if isinstance(exc, CrossTaskReferenceError):
+        return _Reject(
+            "CROSS_TASK_REFERENCE", str(exc) or "cross-task reference"
+        )
+    if isinstance(exc, IdempotencyConflict):
+        return _Reject("IDEMPOTENCY_CONFLICT", str(exc) or "idempotency conflict")
+    if isinstance(exc, IntegrityViolation):
+        return _Reject("INTEGRITY_VIOLATION", str(exc) or "integrity violation")
+    if isinstance(exc, StorageBusy):
+        return _Reject("STORAGE_BUSY", str(exc) or "storage busy")
+    if isinstance(exc, StorageError):
+        return _Reject("STORAGE_ERROR", str(exc) or "storage error")
+    if isinstance(exc, ValidationError):
+        return _Reject("VALIDATION_ERROR", str(exc) or "validation error")
+    return _Reject("INTERNAL_ERROR", "internal error", {"internal": True})
 
 
 def _map_storage_error(exc: Exception) -> Exception:
