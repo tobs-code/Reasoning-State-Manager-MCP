@@ -70,6 +70,19 @@ _ITEM_LIFECYCLE_EVENT_TYPES = frozenset({"ITEM_CREATED", "ITEM_TRANSITIONED"})
 _CREATED_EVENT_TYPES = frozenset({"ITEM_CREATED", "EVIDENCE_CREATED", "ITEM_EVIDENCE_LINKED"})
 _LINK_RELATION_VALUES = frozenset({"SUPPORTS", "CONTRADICTS", "CONTEXT"})
 
+# Dispatcher für die Core-Request-Builder (Implementierungsschritt 1).
+# Schlüssel = Core-Methodenname = operation in idempotency_records.
+_CORE_REQUEST_BUILDERS = {
+    "create_task": "_core_request_create_task",
+    "add_item": "_core_request_add_item",
+    "apply_transition": "_core_request_apply_transition",
+    "add_evidence": "_core_request_add_evidence",
+    "link_evidence": "_core_request_link_evidence",
+    "create_relationship": "_core_request_create_relationship",
+    "change_relationship": "_core_request_change_relationship",
+    "revoke_relationship": "_core_request_revoke_relationship",
+}
+
 
 def _loads(value: str) -> Any:
     try:
@@ -206,8 +219,8 @@ class ReasoningStateManager:
 
     def create_task(self, *, idempotency_key: str, title: str) -> dict[str, Any]:
         self._require_key(idempotency_key)
-        title = self._text(title, "title")
-        request = {"title": title}
+        request = self._core_request_create_task(title=title)
+        title = request["title"]
         with self.store.transaction() as conn:
             old = self._idempotent(conn, "create_task", idempotency_key, request)
             if old is not None:
@@ -221,10 +234,10 @@ class ReasoningStateManager:
 
     def add_item(self, *, idempotency_key: str, task_id: str, item_type: str, content: str, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
         self._require_key(idempotency_key)
-        content = self._text(content, "content")
-        item_type = self._item_type(item_type)
-        metadata = self._json_object(metadata)
-        request = {"task_id": task_id, "item_type": item_type, "content": content, "metadata": metadata}
+        request = self._core_request_add_item(task_id=task_id, item_type=item_type, content=content, metadata=metadata)
+        item_type = request["item_type"]
+        content = request["content"]
+        metadata = request["metadata"]
         with self.store.transaction() as conn:
             old = self._idempotent(conn, "add_item", idempotency_key, request)
             if old is not None:
@@ -240,12 +253,12 @@ class ReasoningStateManager:
 
     def add_evidence(self, *, idempotency_key: str, task_id: str, kind: str, content: str, locator: str | None = None, provenance: dict[str, Any] | None = None, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
         self._require_key(idempotency_key)
-        kind = self._text(kind, "kind")
-        content = self._text(content, "content")
-        provenance = self._json_object(provenance)
-        metadata = self._json_object(metadata)
-        locator = self._evidence_locator(locator)
-        request = {"task_id": task_id, "kind": kind, "content": content, "locator": locator, "provenance": provenance, "metadata": metadata}
+        request = self._core_request_add_evidence(task_id=task_id, kind=kind, content=content, locator=locator, provenance=provenance, metadata=metadata)
+        kind = request["kind"]
+        content = request["content"]
+        locator = request["locator"]
+        provenance = request["provenance"]
+        metadata = request["metadata"]
         with self.store.transaction() as conn:
             old = self._idempotent(conn, "add_evidence", idempotency_key, request)
             if old is not None:
@@ -261,8 +274,8 @@ class ReasoningStateManager:
 
     def link_evidence(self, *, idempotency_key: str, item_id: str, evidence_id: str, relation: str, created_by: str | None = None) -> dict[str, Any]:
         self._require_key(idempotency_key)
-        relation = self._evidence_relation(relation)
-        request = {"item_id": item_id, "evidence_id": evidence_id, "relation": relation, "created_by": created_by}
+        request = self._core_request_link_evidence(item_id=item_id, evidence_id=evidence_id, relation=relation, created_by=created_by)
+        relation = request["relation"]
         with self.store.transaction() as conn:
             old = self._idempotent(conn, "link_evidence", idempotency_key, request)
             if old is not None:
@@ -290,10 +303,10 @@ class ReasoningStateManager:
 
     def create_relationship(self, *, idempotency_key: str, source_item_id: str, target_item_id: str, relation_type: str, reason: str, actor: str) -> dict[str, Any]:
         self._require_key(idempotency_key)
-        reason = self._relationship_text(reason, "reason", 2000)
-        actor = self._relationship_text(actor, "actor", 128)
-        relation_type = self._relationship_type(relation_type)
-        request = {"source_item_id": source_item_id, "target_item_id": target_item_id, "relation_type": relation_type, "reason": reason, "actor": actor}
+        request = self._core_request_create_relationship(source_item_id=source_item_id, target_item_id=target_item_id, relation_type=relation_type, reason=reason, actor=actor)
+        reason = request["reason"]
+        actor = request["actor"]
+        relation_type = request["relation_type"]
         with self.store.transaction() as conn:
             old = self._idempotent(conn, "create_relationship", idempotency_key, request)
             if old is not None:
@@ -339,10 +352,10 @@ class ReasoningStateManager:
 
     def change_relationship(self, *, idempotency_key: str, relationship_id: str, expected_version: int, relation_type: str, reason: str, actor: str) -> dict[str, Any]:
         self._require_key(idempotency_key)
-        reason = self._relationship_text(reason, "reason", 2000)
-        actor = self._relationship_text(actor, "actor", 128)
-        relation_type = self._relationship_type(relation_type)
-        request = {"relationship_id": relationship_id, "expected_version": expected_version, "relation_type": relation_type, "reason": reason, "actor": actor}
+        request = self._core_request_change_relationship(relationship_id=relationship_id, expected_version=expected_version, relation_type=relation_type, reason=reason, actor=actor)
+        reason = request["reason"]
+        actor = request["actor"]
+        relation_type = request["relation_type"]
         with self.store.transaction() as conn:
             old = self._idempotent(conn, "change_relationship", idempotency_key, request)
             if old is not None:
@@ -371,9 +384,9 @@ class ReasoningStateManager:
 
     def revoke_relationship(self, *, idempotency_key: str, relationship_id: str, expected_version: int, reason: str, actor: str) -> dict[str, Any]:
         self._require_key(idempotency_key)
-        reason = self._relationship_text(reason, "reason", 2000)
-        actor = self._relationship_text(actor, "actor", 128)
-        request = {"relationship_id": relationship_id, "expected_version": expected_version, "reason": reason, "actor": actor}
+        request = self._core_request_revoke_relationship(relationship_id=relationship_id, expected_version=expected_version, reason=reason, actor=actor)
+        reason = request["reason"]
+        actor = request["actor"]
         with self.store.transaction() as conn:
             old = self._idempotent(conn, "revoke_relationship", idempotency_key, request)
             if old is not None:
@@ -616,8 +629,8 @@ class ReasoningStateManager:
 
     def apply_transition(self, *, idempotency_key: str, item_id: str, expected_version: int, target_status: str, reason: str, evidence_refs: Iterable[str] = ()) -> dict[str, Any]:
         self._require_key(idempotency_key)
-        refs = tuple(evidence_refs)
-        request = {"item_id": item_id, "expected_version": expected_version, "target_status": target_status, "reason": reason, "evidence_refs": refs}
+        request = self._core_request_apply_transition(item_id=item_id, expected_version=expected_version, target_status=target_status, reason=reason, evidence_refs=evidence_refs)
+        refs = request["evidence_refs"]
         with self.store.transaction() as conn:
             old = self._idempotent(conn, "apply_transition", idempotency_key, request)
             if old is not None:
@@ -1361,6 +1374,71 @@ class ReasoningStateManager:
     def _assert_relationship_immutable_fields(previous: dict[str, Any], current: dict[str, Any]) -> None:
         if any(current[field] != previous[field] for field in _RELATIONSHIP_IMMUTABLE_FIELDS):
             raise IntegrityViolation("relationship immutable fields changed")
+
+    # ------------------------------------------------------------------
+    # Core-Request-Builder (Implementierungsschritt 1)
+    #
+    # Einzige Quelle der Core-Request-Identität: Probe und Mutation
+    # verwenden dieselbe normalisierte Param→Request-Pipeline. Die
+    # Normalisierung ist per Golden-Tests (tests/test_core_request_builders.py)
+    # als Ist-Verhalten fixiert — keine semantische Bereinigung.
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _core_request(operation: str, params: Mapping[str, Any]) -> dict[str, Any]:
+        name = _CORE_REQUEST_BUILDERS.get(operation)
+        if name is None:
+            raise ValidationError(f"unknown core request operation: {operation}")
+        return getattr(ReasoningStateManager, name)(**params)
+
+    @staticmethod
+    def _core_request_create_task(*, title: str) -> dict[str, Any]:
+        return {"title": ReasoningStateManager._text(title, "title")}
+
+    @staticmethod
+    def _core_request_add_item(*, task_id: str, item_type: Any, content: str, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
+        content = ReasoningStateManager._text(content, "content")
+        item_type = ReasoningStateManager._item_type(item_type)
+        metadata = ReasoningStateManager._json_object(metadata)
+        return {"task_id": task_id, "item_type": item_type, "content": content, "metadata": metadata}
+
+    @staticmethod
+    def _core_request_apply_transition(*, item_id: str, expected_version: int, target_status: str, reason: str, evidence_refs: Iterable[str] = ()) -> dict[str, Any]:
+        refs = tuple(evidence_refs)
+        return {"item_id": item_id, "expected_version": expected_version, "target_status": target_status, "reason": reason, "evidence_refs": refs}
+
+    @staticmethod
+    def _core_request_add_evidence(*, task_id: str, kind: str, content: str, locator: str | None = None, provenance: dict[str, Any] | None = None, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
+        kind = ReasoningStateManager._text(kind, "kind")
+        content = ReasoningStateManager._text(content, "content")
+        provenance = ReasoningStateManager._json_object(provenance)
+        metadata = ReasoningStateManager._json_object(metadata)
+        locator = ReasoningStateManager._evidence_locator(locator)
+        return {"task_id": task_id, "kind": kind, "content": content, "locator": locator, "provenance": provenance, "metadata": metadata}
+
+    @staticmethod
+    def _core_request_link_evidence(*, item_id: str, evidence_id: str, relation: Any, created_by: str | None = None) -> dict[str, Any]:
+        return {"item_id": item_id, "evidence_id": evidence_id, "relation": ReasoningStateManager._evidence_relation(relation), "created_by": created_by}
+
+    @staticmethod
+    def _core_request_create_relationship(*, source_item_id: str, target_item_id: str, relation_type: Any, reason: str, actor: str) -> dict[str, Any]:
+        reason = ReasoningStateManager._relationship_text(reason, "reason", 2000)
+        actor = ReasoningStateManager._relationship_text(actor, "actor", 128)
+        relation_type = ReasoningStateManager._relationship_type(relation_type)
+        return {"source_item_id": source_item_id, "target_item_id": target_item_id, "relation_type": relation_type, "reason": reason, "actor": actor}
+
+    @staticmethod
+    def _core_request_change_relationship(*, relationship_id: str, expected_version: int, relation_type: Any, reason: str, actor: str) -> dict[str, Any]:
+        reason = ReasoningStateManager._relationship_text(reason, "reason", 2000)
+        actor = ReasoningStateManager._relationship_text(actor, "actor", 128)
+        relation_type = ReasoningStateManager._relationship_type(relation_type)
+        return {"relationship_id": relationship_id, "expected_version": expected_version, "relation_type": relation_type, "reason": reason, "actor": actor}
+
+    @staticmethod
+    def _core_request_revoke_relationship(*, relationship_id: str, expected_version: int, reason: str, actor: str) -> dict[str, Any]:
+        reason = ReasoningStateManager._relationship_text(reason, "reason", 2000)
+        actor = ReasoningStateManager._relationship_text(actor, "actor", 128)
+        return {"relationship_id": relationship_id, "expected_version": expected_version, "reason": reason, "actor": actor}
 
     def _idempotent(self, conn: sqlite3.Connection, operation: str, key: str, request: Any) -> dict[str, Any] | None:
         row = conn.execute("SELECT request_hash, response_json FROM idempotency_records WHERE operation = ? AND idempotency_key = ?", (operation, key)).fetchone()
