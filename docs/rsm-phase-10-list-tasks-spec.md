@@ -147,26 +147,40 @@ request ≤ 1 MiB raw and canonical, depth ≤ 100).
 
 | Field | Required | Type | Constraints |
 |---|---|---|---|
-| `created_at` | yes | str | must be a **canonical `iso_now` timestamp** — see validation rule below |
+| `created_at` | yes | str | non-empty — **opaque position marker**, see validation rule below |
 | `task_id` | yes | str | non-empty (`_require_id` convention: exact match, not stripped) |
 
 `cursor.created_at` validation rule (normative):
 
-- The value must parse via `datetime.fromisoformat` and be timezone-aware.
-- After normalization `astimezone(timezone.utc).isoformat(timespec="microseconds")`
-  the result must equal the input string **exactly**. This admits precisely
-  the canonical `YYYY-MM-DDTHH:MM:SS.ffffff+00:00` form that `iso_now`
-  produces (`rsm/clock.py:16-20`) and that the `tasks.created_at` column
-  stores — no `Z` suffix, no offset other than `+00:00`, no missing or
-  extra fractional digits, no whitespace.
-- Rationale: the cursor is compared **lexicographically** against stored
-  `TEXT` values in SQL. Any non-canonical ISO-8601 spelling that sorts
-  differently would silently select a wrong page position. Canonical-form
-  enforcement makes the wire value and the storage value identical.
+- The value must be a **non-empty string**. That is the *entire* format
+  contract: `cursor.created_at` is an **opaque position marker**, not a
+  validated timestamp.
+- Clients must echo a previous `next_cursor` **verbatim**. The server
+  compares the string lexicographically against stored `TEXT` values —
+  exactly the same comparison the `ORDER BY` uses. Whatever string was
+  stored in `tasks.created_at` is therefore a valid cursor position,
+  **including non-canonical values** (e.g. legacy rows written before the
+  `iso_now` format was fixed, or rows produced by an injected `Clock`).
+- Rationale (revision): the earlier canonical round-trip rule
+  (`fromisoformat` → UTC → `isoformat(microseconds)` → string equality)
+  was **removed**. It created a self-inflicted dead end: `next_cursor`
+  echoes the stored `created_at` verbatim, so whenever the last returned
+  row carried a non-canonical timestamp, the server emitted a cursor its
+  own validator rejected — `has_more: true` with an unusable
+  `next_cursor`, making all subsequent tasks unreachable via cursor
+  continuation. Since the SQL predicate is a pure string comparison, the
+  canonical check protected nothing mechanically; it only broke the
+  server's own round-trip guarantee.
+- Consequence, stated honestly: a client-supplied `created_at` that is
+  *not* a verbatim `next_cursor` (e.g. `"garbage"`, a `Z`-suffix spelling,
+  a `+02:00` offset) is **accepted** and selects a deterministic — but
+  meaningless-to-the-client — position. There is no format-based
+  rejection anymore; correctness relies on clients echoing `next_cursor`
+  unchanged, which the contract already required.
 - An invalid `cursor` — wrong types, missing member, unknown member,
-  unparseable or non-canonical `created_at`, empty `task_id` — is always
-  `VALIDATION_ERROR`. **It must never be treated as "no cursor" and must
-  never silently fall back to the first page.**
+  empty `created_at`/`task_id` — is always `VALIDATION_ERROR` (or
+  `UNKNOWN_FIELD` for extra members). **It must never be treated as "no
+  cursor" and must never silently fall back to the first page.**
 
 Rules:
 
@@ -269,7 +283,7 @@ Field definitions:
 | `count` | int | Number of entries **in this response** (`len(tasks)`). Not a total |
 | `limit` | int | Effective limit applied (echo of request default/resolved value) |
 | `has_more` | bool | `true` iff at least one matching task exists **after** the last returned entry within the same read snapshot. Determined internally by reading `limit + 1` rows inside the snapshot, returning at most `limit` — no separate `COUNT(*)` query and no cross-request state |
-| `next_cursor` | object or null | `{created_at, task_id}` of the **last returned entry**, present iff `has_more` is `true`; `null` on the last page or empty result. **Normative:** it must be derived exclusively from the last *returned* row — never from the internal `limit + 1` probe row, which is trimmed before the response is built. Deriving it from the probe row would make the next page skip exactly that task |
+| `next_cursor` | object or null | `{created_at, task_id}` of the **last returned entry**, present iff `has_more` is `true`; `null` on the last page or empty result. `created_at` is the **verbatim stored value** — an opaque position marker, not necessarily a canonical timestamp (§3). **Normative:** it must be derived exclusively from the last *returned* row — never from the internal `limit + 1` probe row, which is trimmed before the response is built. Deriving it from the probe row would make the next page skip exactly that task. **Invariant:** because the cursor validator accepts any non-empty string (§3), a `next_cursor` emitted by the server is *always* acceptable to the server's own validator — `has_more: true` can never produce an unusable cursor |
 | `consistency` | str | `"single_read_snapshot"` — explicit statement that the page reflects one consistent read snapshot |
 | `contract_versions` | object | `{"task_list": 1}` |
 | `trust` | object | Same shape/concept as context documents (`agent.py:501-505`); `untrusted_scope` is `"title"` only |
@@ -288,7 +302,10 @@ Precise cardinality semantics:
   row is used solely to set `has_more` and is never exposed; if it were
   used for the cursor, the next page would skip exactly that task.
 - `next_cursor` is only meaningful together with `has_more`; clients must
-  echo it verbatim as the next request's `cursor`.
+  echo it verbatim as the next request's `cursor`. The echoed
+  `created_at` may be a non-canonical stored value (legacy or
+  clock-injected rows); that is expected and valid — it is a position
+  marker, not a timestamp the client must interpret (§3).
 
 Task entry fields rationale: `task_id` is required for all subsequent
 operations; `title` is the only human-meaningful discovery attribute;
@@ -395,6 +412,15 @@ more rows exist beyond this page" — nothing about future states.
 - A stable, gap-free enumeration of "all tasks that existed at time T"
   across multiple requests.
 - That a task created during pagination will be discovered.
+- Chronological correctness of the ordering **across mixed timestamp
+  formats**. `ORDER BY created_at` is lexicographic on the stored `TEXT`.
+  For `iso_now`-canonical values this coincides with chronological order;
+  for non-canonical stored values (legacy fixtures, injected clocks,
+  variable-length fractional seconds) the order is deterministic but
+  **not guaranteed chronological**. The cursor contract (§3) treats
+  `created_at` as an opaque position marker precisely so that such rows
+  remain reachable — reachability is guaranteed, chronological semantics
+  are not.
 - Any ordering between `created_at` values produced by non-`iso_now`
   clocks (custom `Clock` injection is a test/internal facility; the MCP
   server always uses `SystemClock`, IMPLEMENTED `mcp_server.py:312`).
@@ -453,7 +479,7 @@ machinery (`_error_document`, `_map_storage_error`, `_parse_input`,
 | Unknown field at any level (incl. inside `cursor`) | `UNKNOWN_FIELD` (+`details.fields`) | `_check_fields` (IMPLEMENTED) |
 | `schema_version != 1` (incl. bool/float) | `UNSUPPORTED_SCHEMA_VERSION` | validator (IMPLEMENTED pattern) |
 | `limit` wrong type/range | `VALIDATION_ERROR` | new validator |
-| `cursor` malformed: unknown member, missing member, wrong types, empty `task_id`, non-canonical/unparseable `created_at` | `UNKNOWN_FIELD` or `VALIDATION_ERROR` | new validator — **never** a silent fallback to page 1 |
+| `cursor` malformed: unknown member, missing member, wrong types, empty `created_at`/`task_id` | `UNKNOWN_FIELD` or `VALIDATION_ERROR` | new validator — **never** a silent fallback to page 1. Non-empty-string `created_at` values of *any* format are accepted (opaque position marker, §3) |
 | SQLite locked/busy | `STORAGE_BUSY` | `_map_storage_error` (IMPLEMENTED `agent.py:2223-2224`) |
 | Other storage failure | `STORAGE_ERROR` | `_map_storage_error` (IMPLEMENTED `agent.py:2225-2226`) |
 | Stored row structurally unusable (e.g. NULL in NOT NULL column — defensive) | `INTEGRITY_VIOLATION` | `_map_storage_error`, only if core validates row shape; see note |
@@ -495,8 +521,9 @@ style; read-only proof per `test_probe_is_read_only` pattern.
 | 8 | Filters | gateway | n/a | no filter fields exist; `status`/`title`/`created_after` in request → `UNKNOWN_FIELD` |
 | 9 | Invalid `schema_version` | gateway | `2`, `1.0`, `true`, missing | `UNSUPPORTED_SCHEMA_VERSION` / `VALIDATION_ERROR` per type rules |
 | 10 | Unknown fields | gateway | extra top-level field; extra `cursor` member; `cursor` missing one member | `UNKNOWN_FIELD` / `VALIDATION_ERROR` respectively |
-| 10a | Strict cursor validation | gateway | `cursor.created_at` variants: `Z` suffix, `+02:00` offset, no fractional seconds, date-only, garbage string, non-str; `cursor.task_id` empty/non-str; `cursor` as non-object | all → `VALIDATION_ERROR` (or `UNKNOWN_FIELD` for extra members); **assert the response is an error document, never a page-1 result** — no silent fallback |
-| 10b | Canonical cursor acceptance | gateway | `next_cursor` echoed verbatim from a previous response | accepted; returns strictly the following page |
+| 10a | Cursor validation (opaque marker) | gateway | `cursor` as non-object; missing member; unknown member; `created_at` non-str/empty; `task_id` empty/non-str | structural violations → `VALIDATION_ERROR`/`UNKNOWN_FIELD`; **assert the response is an error document, never a page-1 result** — no silent fallback. Arbitrary non-empty `created_at` strings (`"garbage"`, `Z` suffix, `+02:00`, no fractional seconds) are **accepted** and yield a deterministic position — they are not format-rejected (§3) |
+| 10b | Cursor round-trip | gateway | `next_cursor` echoed verbatim from a previous response | accepted; returns strictly the following page |
+| 10c | **Legacy-cursor regression** | gateway+core | raw-SQL legacy row with non-canonical `created_at` (e.g. `2026-12-19T00:00:00+00:00`, the `test_rsm.py:737` fixture format) inserted so it lands as the **last returned entry of a page with `has_more: true`** | `next_cursor.created_at` equals the stored string verbatim; echoing it returns the following page with the remaining tasks — **no `VALIDATION_ERROR`, no dead end**. This is the regression test for the removed canonical check |
 | 11 | Read-only proof | core | snapshot all tables (`tasks`, `items`, `evidence`, `item_evidence`, `relationships`, `events`, `idempotency_records`) before/after call | byte-identical state; zero new events; zero idempotency records |
 | 12 | Concurrent creation during pagination | gateway/core (threads, pattern of `test_execute_race.py`/`test_execute_concurrent_tally.py`) | page 1 fetched; `create_task` committed; page 2 fetched | page 2 consistent with *its own* snapshot; document actual skip/appear behavior; assert **no duplicates ever** and per-request snapshot consistency — never assert gap-free enumeration |
 | 13 | MCP stdio transport | mcp | `ClientSession` over stdio (`test_mcp_server.py` harness) | tool listed (inventory now six), call returns same document as direct gateway call (parity), error path returns error document not transport error |
@@ -591,7 +618,8 @@ Mirror the `verify_replay` read path exactly (`agent.py:435-449,
 - `_validate_list_tasks_request`: `_check_fields`; `schema_version` int
   `==1`; `limit` optional int `1..1000`; `cursor` optional object with
   `_check_fields` against `_LIST_TASKS_CURSOR_FIELDS`, `created_at`
-  canonical `iso_now` round-trip check per §3, `task_id` non-empty str.
+  non-empty str (opaque position marker per §3 — **no** timestamp format
+  check), `task_id` non-empty str.
   Invalid cursor → `_Reject("VALIDATION_ERROR", …)` — never silently
   ignored.
 - Response builder: assemble §4 document; `next_cursor` derived **only**
@@ -682,12 +710,18 @@ separate later decision — see §11).
    `ReasoningStateManager` accepts any `Clock`; the MCP server fixes
    `SystemClock`. Documented in §5.5; no code guard proposed (consistent
    with existing trust in stored timestamps).
-8. **`cursor` validation — DECIDED (strict).** `cursor.created_at` must
-   satisfy the canonical round-trip rule of §3 (parseable ISO-8601,
-   UTC-normalized, `isoformat(timespec="microseconds")`-identical to the
-   input); `cursor.task_id` must be a non-empty str. Any violation →
+8. **`cursor` validation — DECIDED (opaque position marker).**
+   `cursor.created_at` must be a non-empty str and nothing more; it is
+   compared lexicographically against stored `TEXT` values, so any
+   verbatim stored value — canonical or not — is a valid position.
+   `cursor.task_id` must be a non-empty str. Structural violations
+   (wrong types, missing/unknown members, empty strings) →
    `VALIDATION_ERROR`/`UNKNOWN_FIELD`. An invalid cursor is **never**
-   treated as absent and **never** falls back to page 1. Binding for v1.
+   treated as absent and **never** falls back to page 1. The earlier
+   canonical round-trip rule was removed: it made the server emit
+   `next_cursor` values its own validator rejected whenever a page ended
+   on a non-canonically stored `created_at` (legacy/injected-clock rows),
+   breaking cursor continuation with `has_more: true`. Binding for v1.
 
 ---
 
@@ -699,8 +733,8 @@ The implementation is complete when **all** of the following hold:
    exactly six tools; all five existing tools behave byte-identically.
 2. Request contract §3 implemented exactly: fields, types, defaults,
    bounds, `UNKNOWN_FIELD`/`UNSUPPORTED_SCHEMA_VERSION`/`VALIDATION_ERROR`/
-   `REQUEST_TOO_LARGE` behavior — including the strict canonical
-   `cursor.created_at` rule and the no-silent-fallback guarantee.
+   `REQUEST_TOO_LARGE` behavior — including the opaque-marker
+   `cursor.created_at` rule (§3) and the no-silent-fallback guarantee.
 3. Response contract §4 implemented exactly: `kind`, `tasks` (six fields
    each), `count`, `limit`, `has_more`, `next_cursor`, `consistency`,
    `contract_versions`, `trust`, `limitations`.
