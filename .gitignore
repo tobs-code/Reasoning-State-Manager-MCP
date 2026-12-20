@@ -41,3 +41,7 @@ temp/
 
 # Benchmark-Artefakte (Datenbanken, Manifeste) — keine Quelldateien
 benchmarks/data/
+data/
+rsm.sqlite3-wal
+rsm.sqlite3-shm
+rsm.sqlite3
