@@ -31,7 +31,7 @@ from .models import (AnalysisResult, ContextEvent, ContextEvidence, ContextHisto
                      ContextRelationship, ContextSnapshot, ContextTask,
                      ConflictReport, DependencyResult, HistoricalContextObject,
                      ImpactResult, ItemStatus, ItemType, RelationshipType, ReplayRecord, ReplayResult,
-                     Snapshot, TransitionProposal)
+                     Snapshot, TaskListPage, TransitionProposal)
 from .transitions import FINAL_REQUIRING_SUPPORT, validate_transition
 from .traversal import traverse
 
@@ -1018,6 +1018,55 @@ class ReasoningStateManager:
     def verify_replay(self, task_id: str) -> ReplayResult:
         with self.store._read_transaction() as conn:
             return self._verify_replay(conn, task_id)
+
+    def list_tasks(
+        self,
+        *,
+        cursor_created_at: str | None = None,
+        cursor_task_id: str | None = None,
+        limit: int = 100,
+    ) -> TaskListPage:
+        """Read-only Keyset-Listing aller Tasks, sortiert nach
+        ``(created_at, task_id)`` aufsteigend.
+
+        Liest innerhalb einer einzelnen ``_read_transaction`` höchstens
+        ``limit + 1`` Zeilen; die Sonde bestimmt nur ``has_more`` und wird
+        nicht zurückgegeben. Der Cursor ist eine exklusive Untergrenze —
+        Seitenüberlappungen sind ausgeschlossen, übersprungene Inserts
+        unter Parallelbetrieb sind möglich (siehe
+        docs/rsm-phase-10-list-tasks-spec.md §5).
+        """
+        if type(limit) is not int or limit < 1:
+            raise ValidationError("limit must be an int >= 1")
+        if (cursor_created_at is None) != (cursor_task_id is None):
+            raise ValidationError(
+                "cursor_created_at and cursor_task_id must be supplied together"
+            )
+        if cursor_created_at is not None and (
+            type(cursor_created_at) is not str
+            or not cursor_created_at
+            or type(cursor_task_id) is not str
+            or not cursor_task_id
+        ):
+            raise ValidationError("cursor values must be non-empty strings")
+        query = (
+            "SELECT task_id, title, status, created_at, updated_at, "
+            "last_event_seq FROM tasks"
+        )
+        params: list[Any] = []
+        if cursor_created_at is not None:
+            query += (
+                " WHERE (created_at > ? OR (created_at = ? AND task_id > ?))"
+            )
+            params.extend(
+                (cursor_created_at, cursor_created_at, cursor_task_id)
+            )
+        query += " ORDER BY created_at, task_id LIMIT ?"
+        params.append(limit + 1)
+        with self.store._read_transaction() as conn:
+            rows = conn.execute(query, params).fetchall()
+        page = tuple(dict(row) for row in rows[:limit])
+        return TaskListPage(page, len(rows) > limit)
 
     def analyze_conflicts(self, *, task_id: str, rules: Iterable[Any]) -> ConflictReport:
         if type(task_id) is not str or not task_id.strip():

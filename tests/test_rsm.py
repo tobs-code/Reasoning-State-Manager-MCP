@@ -5,7 +5,7 @@ import sqlite3
 import tempfile
 import threading
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from rsm import ReasoningStateManager, SQLiteStore
 from rsm.errors import CrossTaskReferenceError, DuplicateRelationship, EvidenceNotFound, IdempotencyConflict, IntegrityViolation, InvalidRelationshipChange, InvalidTransition, MissingEvidenceOrReason, RelationshipNotFound, StorageError, ValidationError, VersionConflict
@@ -956,6 +956,274 @@ class RSMTests(unittest.TestCase):
             self.assertEqual(reader.get_potential_impact_candidates(item_id=target["item_id"]), [])
             reader_store.close()
             writer_store.close()
+
+
+class AdvancingClock:
+    """Clock, der pro now()-Aufruf um eine Sekunde weiterzählt."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def now(self) -> datetime:
+        self.calls += 1
+        return datetime(2026, 12, 19, tzinfo=timezone.utc) + timedelta(
+            seconds=self.calls
+        )
+
+
+class ListTasksCoreTests(unittest.TestCase):
+    """Core-Methode ``list_tasks`` (Keyset-Pagination, read-only)."""
+
+    def setUp(self) -> None:
+        self.store = SQLiteStore(":memory:")
+        self.rsm = ReasoningStateManager(self.store, FixedClock())
+
+    def tearDown(self) -> None:
+        self.store.close()
+
+    def _task_ids(self) -> list[str]:
+        rows = self.store.connection.execute(
+            "SELECT task_id FROM tasks ORDER BY created_at, task_id"
+        ).fetchall()
+        return [row[0] for row in rows]
+
+    def _page_ids(self, page) -> list[str]:
+        return [t["task_id"] for t in page.tasks]
+
+    # -- Sortierung --------------------------------------------------------
+
+    def test_same_created_at_sorted_by_task_id(self):
+        # FixedClock: identische created_at für alle Tasks.
+        ids = []
+        for i in range(4):
+            task = self.rsm.create_task(
+                idempotency_key=f"k{i}", title=f"t{i}"
+            )
+            ids.append(task["task_id"])
+        page = self.rsm.list_tasks(limit=10)
+        self.assertEqual(self._page_ids(page), sorted(ids))
+        self.assertFalse(page.has_more)
+
+    def test_distinct_created_at_sorted_chronologically(self):
+        store = SQLiteStore(":memory:")
+        try:
+            rsm = ReasoningStateManager(store, AdvancingClock())
+            created = []
+            for i in range(4):
+                task = rsm.create_task(
+                    idempotency_key=f"k{i}", title=f"t{i}"
+                )
+                created.append(task["task_id"])
+            rows = store.connection.execute(
+                "SELECT task_id, created_at FROM tasks"
+            ).fetchall()
+            expected = [r[0] for r in sorted(rows, key=lambda r: r[1])]
+            page = rsm.list_tasks(limit=10)
+            self.assertEqual(self._page_ids(page), expected)
+            self.assertEqual(page.tasks[0]["created_at"], min(
+                r[1] for r in rows
+            ))
+        finally:
+            store.close()
+
+    # -- Keyset-Pagination ---------------------------------------------------
+
+    def test_keyset_pages_cover_all_rows_once(self):
+        for i in range(5):
+            self.rsm.create_task(idempotency_key=f"k{i}", title=f"t{i}")
+        seen: list[str] = []
+        cursor_created_at = None
+        cursor_task_id = None
+        while True:
+            page = self.rsm.list_tasks(
+                cursor_created_at=cursor_created_at,
+                cursor_task_id=cursor_task_id,
+                limit=2,
+            )
+            self.assertLessEqual(len(page.tasks), 2)
+            seen.extend(self._page_ids(page))
+            if not page.has_more:
+                break
+            last = page.tasks[-1]
+            cursor_created_at = last["created_at"]
+            cursor_task_id = last["task_id"]
+        self.assertEqual(seen, self._task_ids())
+
+    def test_has_more_uses_limit_plus_one_probe(self):
+        # Exakt limit+1 Zeilen vorhanden: has_more muss True sein,
+        # die Sonde darf nicht in tasks auftauchen.
+        for i in range(3):
+            self.rsm.create_task(idempotency_key=f"k{i}", title=f"t{i}")
+        page = self.rsm.list_tasks(limit=2)
+        self.assertEqual(len(page.tasks), 2)
+        self.assertTrue(page.has_more)
+        probe_id = self._task_ids()[2]
+        self.assertNotIn(probe_id, self._page_ids(page))
+
+    def test_exact_multiple_of_limit_has_no_extra_probe(self):
+        # 4 Tasks, limit=2: zweite Seite hat exakt 2, keine Sonde →
+        # has_more=False.
+        for i in range(4):
+            self.rsm.create_task(idempotency_key=f"k{i}", title=f"t{i}")
+        first = self.rsm.list_tasks(limit=2)
+        self.assertTrue(first.has_more)
+        last = first.tasks[-1]
+        second = self.rsm.list_tasks(
+            cursor_created_at=last["created_at"],
+            cursor_task_id=last["task_id"],
+            limit=2,
+        )
+        self.assertEqual(len(second.tasks), 2)
+        self.assertFalse(second.has_more)
+
+    def test_empty_result(self):
+        page = self.rsm.list_tasks(limit=5)
+        self.assertEqual(page.tasks, ())
+        self.assertFalse(page.has_more)
+
+    def test_cursor_is_exclusive_lower_bound(self):
+        for i in range(3):
+            self.rsm.create_task(idempotency_key=f"k{i}", title=f"t{i}")
+        ids = self._task_ids()
+        row = self.store.connection.execute(
+            "SELECT created_at FROM tasks WHERE task_id = ?", (ids[1],)
+        ).fetchone()
+        page = self.rsm.list_tasks(
+            cursor_created_at=row[0], cursor_task_id=ids[1], limit=10
+        )
+        self.assertEqual(self._page_ids(page), ids[2:])
+
+    def test_task_created_after_cursor_appears_on_next_page(self):
+        # Append-only mit fortschreitender Uhr: der neue Task hat einen
+        # Sortierschlüssel > Cursor und erscheint auf der Folgeseite.
+        # (Gleiche created_at mit kleinerer task_id wäre der dokumentierte
+        # Skip-Fall — siehe Spec §5.5.)
+        store = SQLiteStore(":memory:")
+        try:
+            rsm = ReasoningStateManager(store, AdvancingClock())
+            rsm.create_task(idempotency_key="a", title="a")
+            page1 = rsm.list_tasks(limit=1)
+            self.assertFalse(page1.has_more)
+            cursor_created_at = page1.tasks[-1]["created_at"]
+            cursor_task_id = page1.tasks[-1]["task_id"]
+            rsm.create_task(idempotency_key="b", title="b")
+            page2 = rsm.list_tasks(
+                cursor_created_at=cursor_created_at,
+                cursor_task_id=cursor_task_id,
+                limit=10,
+            )
+            ids = [t["task_id"] for t in page2.tasks]
+            b_row = store.connection.execute(
+                "SELECT task_id FROM tasks WHERE title = 'b'"
+            ).fetchone()
+            self.assertIn(b_row[0], ids)
+        finally:
+            store.close()
+
+    def test_mixed_timestamp_formats_all_reachable_via_keyset(self):
+        # Legacy-Row mit nicht-kanonischem created_at zwischen kanonischen
+        # Werten: Keyset-Walk muss alle Rows genau einmal erreichen —
+        # der Cursor ist ein opaker Positionsmarker (§3 Spec-Revision).
+        for i in range(3):
+            self.rsm.create_task(idempotency_key=f"k{i}", title=f"t{i}")
+        canon = self.store.connection.execute(
+            "SELECT created_at FROM tasks ORDER BY created_at, task_id"
+        ).fetchall()
+        middle = canon[1][0]
+        # Legacy-Variante: gleicher Zeitpunkt, Sekundenformat ohne µs —
+        # sortiert direkt vor dem kanonischen Zwilling ('+' < '.').
+        legacy_ts = middle.split(".")[0] + "+00:00"
+        self.store.connection.execute(
+            "INSERT INTO tasks VALUES (?, ?, ?, ?, ?, ?)",
+            ("legacy-x", "legacy", "ACTIVE", legacy_ts, legacy_ts, 1),
+        )
+        self.store.connection.commit()
+
+        expected = self._task_ids()
+        self.assertIn("legacy-x", expected)
+        seen: list[str] = []
+        cursor_created_at = None
+        cursor_task_id = None
+        while True:
+            page = self.rsm.list_tasks(
+                cursor_created_at=cursor_created_at,
+                cursor_task_id=cursor_task_id,
+                limit=1,
+            )
+            seen.extend(self._page_ids(page))
+            if not page.has_more:
+                break
+            last = page.tasks[-1]
+            cursor_created_at = last["created_at"]
+            cursor_task_id = last["task_id"]
+        self.assertEqual(seen, expected)
+
+    # -- Argumentvalidierung -------------------------------------------------
+
+    def test_limit_must_be_positive_int(self):
+        for bad in (0, -1, True, "5", 1.5, None):
+            with self.subTest(limit=bad):
+                if bad is None:
+                    # None ist kein gültiger Core-Wert (Gateway mappt
+                    # fehlend/null auf Default).
+                    with self.assertRaises(ValidationError):
+                        self.rsm.list_tasks(limit=None)
+                else:
+                    with self.assertRaises(ValidationError):
+                        self.rsm.list_tasks(limit=bad)
+
+    def test_cursor_arguments_must_be_supplied_together(self):
+        with self.assertRaises(ValidationError):
+            self.rsm.list_tasks(cursor_created_at="x")
+        with self.assertRaises(ValidationError):
+            self.rsm.list_tasks(cursor_task_id="y")
+
+    def test_cursor_values_must_be_nonempty_strings(self):
+        for pair in (("", "id"), ("ts", ""), (123, "id"), ("ts", None)):
+            with self.subTest(pair=pair):
+                with self.assertRaises(ValidationError):
+                    self.rsm.list_tasks(
+                        cursor_created_at=pair[0],
+                        cursor_task_id=pair[1],
+                    )
+
+    def test_page_entries_contain_only_discovery_fields(self):
+        self.rsm.create_task(idempotency_key="k", title="t")
+        page = self.rsm.list_tasks(limit=10)
+        self.assertEqual(len(page.tasks), 1)
+        self.assertEqual(
+            set(page.tasks[0]),
+            {
+                "task_id", "title", "status", "created_at",
+                "updated_at", "last_event_seq",
+            },
+        )
+
+    def test_list_tasks_writes_nothing(self):
+        self.rsm.create_task(idempotency_key="k", title="t")
+        before = {
+            table: [
+                tuple(r)
+                for r in self.store.connection.execute(
+                    f"SELECT * FROM {table} ORDER BY 1, 2"
+                ).fetchall()
+            ]
+            for table in (
+                "tasks", "items", "evidence", "item_evidence",
+                "relationships", "events", "idempotency_records",
+            )
+        }
+        self.rsm.list_tasks(limit=10)
+        after = {
+            table: [
+                tuple(r)
+                for r in self.store.connection.execute(
+                    f"SELECT * FROM {table} ORDER BY 1, 2"
+                ).fetchall()
+            ]
+            for table in before
+        }
+        self.assertEqual(before, after)
 
 
 if __name__ == "__main__":

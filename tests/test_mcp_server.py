@@ -124,7 +124,7 @@ class MCPServerTests(unittest.TestCase):
 
     # -- tests -----------------------------------------------------------
 
-    def test_tool_inventory_exactly_five(self):
+    def test_tool_inventory_exactly_six(self):
         tools = asyncio.run(self.server.list_tools())
         self.assertEqual(
             sorted(t.name for t in tools),
@@ -132,6 +132,7 @@ class MCPServerTests(unittest.TestCase):
                 "rsm_create_task",
                 "rsm_execute_change_request",
                 "rsm_get_context",
+                "rsm_list_tasks",
                 "rsm_submit_change_request",
                 "rsm_verify_replay",
             ],
@@ -161,6 +162,7 @@ class MCPServerTests(unittest.TestCase):
             {
                 "rsm_create_task",
                 "rsm_get_context",
+                "rsm_list_tasks",
                 "rsm_verify_replay",
                 "rsm_submit_change_request",
                 "rsm_execute_change_request",
@@ -216,6 +218,19 @@ class MCPServerTests(unittest.TestCase):
         # Watermark-Abgrenzung.
         self.assertIn("evaluated_at_sequence", vr)
         self.assertIn("not a", vr)  # "not a database-wide sequence"
+
+        lt = " ".join(tools["rsm_list_tasks"].description.lower().split())
+        self.assertIn("read-only", lt)
+        self.assertIn("keyset", lt)
+        self.assertIn("created_at", lt)
+        self.assertIn("task_id", lt)
+        self.assertIn("has_more", lt)
+        self.assertIn("next_cursor", lt)
+        self.assertIn("limit", lt)
+        self.assertIn("single_read_snapshot", lt)
+        self.assertIn("discovery", lt)
+        # Kein Snapshot über mehrere Requests.
+        self.assertIn("no snapshot is", lt)
 
         sub = tools["rsm_submit_change_request"].description.lower()
         self.assertIn("valid=true", sub)
@@ -323,6 +338,7 @@ class MCPServerTests(unittest.TestCase):
             ("rsm_create_task", "create_task"),
             ("rsm_get_context", "get_context"),
             ("rsm_verify_replay", "verify_replay"),
+            ("rsm_list_tasks", "list_tasks"),
             ("rsm_submit_change_request", "submit_change_request"),
             ("rsm_execute_change_request", "execute_change_request"),
         ):
@@ -406,6 +422,10 @@ class MCPServerTests(unittest.TestCase):
         self._call(
             "rsm_verify_replay", {"request": "{broken"}
         )
+        self._call(
+            "rsm_list_tasks", {"request": json.dumps({"schema_version": 1})}
+        )
+        self._call("rsm_list_tasks", {"request": "{broken"})
 
         self.assertEqual(self._persistent_state(), before)
         replay_after = self.rsm.verify_replay(task_id=self.task_id)
@@ -424,6 +444,7 @@ class MCPServerTests(unittest.TestCase):
             "rsm_create_task",
             "rsm_get_context",
             "rsm_verify_replay",
+            "rsm_list_tasks",
             "rsm_submit_change_request",
             "rsm_execute_change_request",
         }
@@ -453,6 +474,7 @@ class MCPServerTests(unittest.TestCase):
                 "rsm_create_task": "create_task",
                 "rsm_get_context": "get_context",
                 "rsm_verify_replay": "verify_replay",
+                "rsm_list_tasks": "list_tasks",
                 "rsm_submit_change_request": "submit_change_request",
                 "rsm_execute_change_request": "execute_change_request",
             }[node.name]
@@ -754,6 +776,98 @@ class MCPServerTests(unittest.TestCase):
         self.assertEqual(captured["request"], raw)
         self.assertEqual(result, captured["response"])
 
+    # -- rsm_list_tasks (Phase 10) ------------------------------------------
+
+    def _list_doc(self, **overrides) -> dict:
+        doc = {"schema_version": 1}
+        doc.update(overrides)
+        return doc
+
+    def test_list_tasks_schema_has_single_request_argument(self):
+        tools = asyncio.run(self.server.list_tools())
+        tool = next(t for t in tools if t.name == "rsm_list_tasks")
+        schema = tool.inputSchema
+        self.assertEqual(schema["type"], "object")
+        self.assertEqual(schema.get("required"), ["request"])
+        self.assertEqual(set(schema["properties"]), {"request"})
+        self.assertEqual(schema["properties"]["request"]["type"], "string")
+
+    def test_list_tasks_success_response(self):
+        result = self._call(
+            "rsm_list_tasks",
+            {"request": json.dumps(self._list_doc())},
+        )
+        self.assertEqual(result["schema_version"], 1)
+        self.assertEqual(result["kind"], "TASK_LIST")
+        self.assertEqual(result["count"], 1)
+        self.assertEqual(result["limit"], 100)
+        self.assertIs(result["has_more"], False)
+        self.assertIsNone(result["next_cursor"])
+        self.assertEqual(
+            result["consistency"], "single_read_snapshot"
+        )
+        self.assertEqual(
+            result["contract_versions"], {"task_list": 1}
+        )
+        self.assertNotIn("ok", result)
+        self.assertNotIn("error", result)
+        task = result["tasks"][0]
+        self.assertEqual(task["task_id"], self.task_id)
+        self.assertEqual(
+            set(task),
+            {
+                "task_id", "title", "status", "created_at",
+                "updated_at", "last_event_seq",
+            },
+        )
+
+    def test_list_tasks_error_document(self):
+        for raw in ("{broken", "[1,2]", '"text"'):
+            result = self._call("rsm_list_tasks", {"request": raw})
+            self.assertIn("error", result, raw)
+            self.assertEqual(
+                result["error"]["code"], "VALIDATION_ERROR", raw
+            )
+        bad = self._list_doc(limit=0)
+        result = self._call(
+            "rsm_list_tasks", {"request": json.dumps(bad)}
+        )
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+        # Strukturverletzung: Cursor ohne task_id → VALIDATION_ERROR.
+        # (Beliebige nicht-leere created_at-Strings sind gültige
+        # Positionen — opaker Marker, Spec §3.)
+        bad_cursor = self._list_doc(cursor={"created_at": "x"})
+        result = self._call(
+            "rsm_list_tasks", {"request": json.dumps(bad_cursor)}
+        )
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+
+    def test_list_tasks_result_identical_to_gateway(self):
+        doc = self._list_doc(limit=10)
+        direct = self.gw.list_tasks(doc)
+        via_mcp = self._call(
+            "rsm_list_tasks", {"request": json.dumps(doc)}
+        )
+        self.assertEqual(via_mcp, direct)
+
+    def test_list_tasks_passes_request_verbatim(self):
+        raw = json.dumps(self._list_doc())
+        captured = {}
+        real = AgentGateway.list_tasks
+
+        def spy(gateway_self, request):
+            out = real(gateway_self, request)
+            captured["request"] = request
+            captured["response"] = out
+            return out
+
+        with patch.object(AgentGateway, "list_tasks", spy):
+            result = self._call(
+                "rsm_list_tasks", {"request": raw}
+            )
+        self.assertEqual(captured["request"], raw)
+        self.assertEqual(result, captured["response"])
+
     # -- rsm_create_task ---------------------------------------------------
 
     def _create_doc(self, key: str | None = None, **overrides) -> dict:
@@ -876,6 +990,7 @@ class MCPServerTests(unittest.TestCase):
             "rsm_create_task",
             "rsm_get_context",
             "rsm_verify_replay",
+            "rsm_list_tasks",
             "rsm_submit_change_request",
             "rsm_execute_change_request",
         ]
@@ -960,6 +1075,10 @@ class MCPStdioIntegrationTests(unittest.TestCase):
                             )
                         },
                     )
+                    results["list_tasks"] = await session_.call_tool(
+                        "rsm_list_tasks",
+                        {"request": json.dumps({"schema_version": 1})},
+                    )
                     results["submit"] = await session_.call_tool(
                         "rsm_submit_change_request",
                         {
@@ -1039,6 +1158,7 @@ class MCPStdioIntegrationTests(unittest.TestCase):
                     "rsm_create_task",
                     "rsm_execute_change_request",
                     "rsm_get_context",
+                    "rsm_list_tasks",
                     "rsm_submit_change_request",
                     "rsm_verify_replay",
                 ],
@@ -1102,6 +1222,7 @@ class MCPStdioIntegrationTests(unittest.TestCase):
                     "rsm_create_task",
                     "rsm_execute_change_request",
                     "rsm_get_context",
+                    "rsm_list_tasks",
                     "rsm_submit_change_request",
                     "rsm_verify_replay",
                 ],
@@ -1143,6 +1264,15 @@ class MCPStdioIntegrationTests(unittest.TestCase):
                 ver_doc["evaluated_at_sequence"],
                 env["executed_at_sequence"],
             )
+
+            # rsm_list_tasks über stdio: read-only Discovery-Listing.
+            lst = results["list_tasks"]
+            self.assertFalse(lst.isError)
+            lst_doc = json.loads(lst.content[0].text)
+            self.assertEqual(lst_doc["kind"], "TASK_LIST")
+            self.assertEqual(lst_doc["count"], 1)
+            self.assertEqual(lst_doc["tasks"][0]["task_id"], task_id)
+            self.assertIs(lst_doc["has_more"], False)
 
             # Unabhängige Persistenzprüfung (neue Verbindung, gleicher File).
             store2 = SQLiteStore(str(db_path))

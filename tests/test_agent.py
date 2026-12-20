@@ -3131,5 +3131,462 @@ class VerifyReplayGatewayTests(AgentGatewayBase):
         self.assertNotIn(sensitive, json.dumps(result))
 
 
+class ListTasksGatewayTests(AgentGatewayBase):
+    """Gateway-Pfad für das read-only Discovery-Listing
+    (docs/rsm-phase-10-list-tasks-spec.md)."""
+
+    def _list_request(self, **overrides) -> dict:
+        doc = {"schema_version": 1}
+        doc.update(overrides)
+        return doc
+
+    def _cursor_for(self, task_index: int = 0) -> dict:
+        tasks = self._all_task_ids()
+        row = self.store.connection.execute(
+            "SELECT created_at FROM tasks WHERE task_id = ?",
+            (tasks[task_index],),
+        ).fetchone()
+        return {"created_at": row[0], "task_id": tasks[task_index]}
+
+    def _all_task_ids(self) -> list[str]:
+        rows = self.store.connection.execute(
+            "SELECT task_id FROM tasks ORDER BY created_at, task_id"
+        ).fetchall()
+        return [row[0] for row in rows]
+
+    def _state_dump(self) -> dict:
+        dump = {}
+        for table in (
+            "tasks", "items", "evidence", "item_evidence",
+            "relationships", "events", "idempotency_records",
+        ):
+            rows = self.store.connection.execute(
+                f"SELECT * FROM {table} ORDER BY 1, 2"
+            ).fetchall()
+            dump[table] = [tuple(row) for row in rows]
+        return dump
+
+    def _new_task(self, key: str, title: str | None = None) -> dict:
+        return self.rsm.create_task(
+            idempotency_key=key, title=title or f"task-{key}"
+        )
+
+    # -- Erfolgspfade -----------------------------------------------------
+
+    def test_single_task_returns_discovery_fields(self):
+        result = self.gw.list_tasks(self._list_request())
+        self.assertEqual(result["schema_version"], 1)
+        self.assertEqual(result["kind"], "TASK_LIST")
+        self.assertEqual(result["count"], 1)
+        self.assertEqual(result["limit"], 100)
+        self.assertIs(result["has_more"], False)
+        self.assertIsNone(result["next_cursor"])
+        self.assertEqual(
+            result["consistency"], "single_read_snapshot"
+        )
+        self.assertEqual(
+            result["contract_versions"], {"task_list": 1}
+        )
+        self.assertNotIn("ok", result)
+        task = result["tasks"][0]
+        self.assertEqual(
+            set(task),
+            {
+                "task_id", "title", "status", "created_at",
+                "updated_at", "last_event_seq",
+            },
+        )
+        self.assertEqual(task["task_id"], self.task_id)
+        self.assertEqual(task["title"], "GW")
+        self.assertEqual(task["status"], "ACTIVE")
+        self.assertEqual(task["last_event_seq"], 1)
+        self.assertIn("trust", result)
+        self.assertTrue(result["limitations"])
+
+    def test_empty_database_returns_empty_page(self):
+        store = SQLiteStore(":memory:")
+        try:
+            gw = AgentGateway(
+                ReasoningStateManager(store, FixedClock())
+            )
+            result = gw.list_tasks(self._list_request())
+            self.assertEqual(result["kind"], "TASK_LIST")
+            self.assertEqual(result["tasks"], [])
+            self.assertEqual(result["count"], 0)
+            self.assertIs(result["has_more"], False)
+            self.assertIsNone(result["next_cursor"])
+        finally:
+            store.close()
+
+    def test_multiple_tasks_sorted_by_created_at_then_task_id(self):
+        # FixedClock erzeugt identische created_at-Werte → sekundäre
+        # Sortierung nach task_id muss greifen.
+        self._new_task("t2", "second")
+        self._new_task("t3", "third")
+        result = self.gw.list_tasks(self._list_request())
+        ids = [t["task_id"] for t in result["tasks"]]
+        self.assertEqual(ids, sorted(ids))
+        self.assertEqual(result["count"], 3)
+
+    def test_limit_one_is_valid(self):
+        self._new_task("t2")
+        result = self.gw.list_tasks(self._list_request(limit=1))
+        self.assertEqual(result["limit"], 1)
+        self.assertEqual(result["count"], 1)
+        self.assertIs(result["has_more"], True)
+        self.assertIsNotNone(result["next_cursor"])
+
+    def test_limit_max_is_valid(self):
+        result = self.gw.list_tasks(self._list_request(limit=1000))
+        self.assertEqual(result["limit"], 1000)
+        self.assertEqual(result["count"], 1)
+        self.assertIs(result["has_more"], False)
+
+    def test_null_limit_uses_default(self):
+        result = self.gw.list_tasks(self._list_request(limit=None))
+        self.assertEqual(result["limit"], 100)
+
+    def test_pagination_covers_all_tasks_without_duplicates(self):
+        for i in range(5):
+            self._new_task(f"t{i}")
+        seen: list[str] = []
+        cursor = None
+        pages = 0
+        while True:
+            request = self._list_request(limit=2)
+            if cursor is not None:
+                request["cursor"] = cursor
+            result = self.gw.list_tasks(request)
+            self.assertEqual(result["ok"], True) if "ok" in result else None
+            pages += 1
+            self.assertLessEqual(len(result["tasks"]), 2)
+            self.assertEqual(result["count"], len(result["tasks"]))
+            for task in result["tasks"]:
+                self.assertNotIn(task["task_id"], seen)
+                seen.append(task["task_id"])
+            if not result["has_more"]:
+                break
+            self.assertIsNotNone(result["next_cursor"])
+            # next_cursor muss exakt der letzten zurückgegebenen Zeile
+            # entsprechen — niemals der (limit+1)-Sondenzeile.
+            last = result["tasks"][-1]
+            self.assertEqual(
+                result["next_cursor"],
+                {
+                    "created_at": last["created_at"],
+                    "task_id": last["task_id"],
+                },
+            )
+            cursor = result["next_cursor"]
+            self.assertLess(pages, 10)
+        self.assertEqual(pages, 3)
+        self.assertEqual(sorted(seen), sorted(self._all_task_ids()))
+
+    def test_probe_row_never_returned_or_used_for_cursor(self):
+        # 3 Tasks, limit=2: die dritte Zeile ist nur die Sonde.
+        for i in range(2):
+            self._new_task(f"extra{i}")
+        first = self.gw.list_tasks(self._list_request(limit=2))
+        self.assertEqual(first["count"], 2)
+        self.assertIs(first["has_more"], True)
+        probe_id = self._all_task_ids()[2]
+        returned_ids = {t["task_id"] for t in first["tasks"]}
+        self.assertNotIn(probe_id, returned_ids)
+        self.assertNotEqual(first["next_cursor"]["task_id"], probe_id)
+        second = self.gw.list_tasks(
+            self._list_request(limit=2, cursor=first["next_cursor"])
+        )
+        self.assertEqual(second["count"], 1)
+        self.assertEqual(second["tasks"][0]["task_id"], probe_id)
+        self.assertIs(second["has_more"], False)
+        self.assertIsNone(second["next_cursor"])
+
+    def test_cursor_excludes_rows_at_or_before_key(self):
+        for i in range(2):
+            self._new_task(f"extra{i}")
+        ids = self._all_task_ids()
+        cursor = {"created_at": "x", "task_id": "y"}
+        row = self.store.connection.execute(
+            "SELECT created_at FROM tasks WHERE task_id = ?", (ids[1],)
+        ).fetchone()
+        cursor = {"created_at": row[0], "task_id": ids[1]}
+        result = self.gw.list_tasks(
+            self._list_request(cursor=cursor)
+        )
+        self.assertEqual([t["task_id"] for t in result["tasks"]], ids[2:])
+
+    def test_mapping_and_bytes_input_accepted(self):
+        payload = self._list_request()
+        for request in (
+            payload,
+            json.dumps(payload).encode("utf-8"),
+        ):
+            with self.subTest(kind=type(request).__name__):
+                result = self.gw.list_tasks(request)
+                self.assertEqual(result["kind"], "TASK_LIST")
+
+    def test_deterministic_response(self):
+        first = self.gw.list_tasks(self._list_request())
+        second = self.gw.list_tasks(self._list_request())
+        self.assertEqual(first, second)
+
+    # -- Read-only ---------------------------------------------------------
+
+    def test_listing_mutates_nothing(self):
+        self._new_task("t2")
+        before = self._state_dump()
+        result = self.gw.list_tasks(self._list_request())
+        self.assertEqual(result["count"], 2)
+        self.assertEqual(self._state_dump(), before)
+
+    # -- Validierung: limit -----------------------------------------------
+
+    def test_limit_bounds(self):
+        for bad in (0, -1, 1001, 10**9):
+            result = self.gw.list_tasks(
+                self._list_request(limit=bad)
+            )
+            self.assertEqual(result["ok"], False, repr(bad))
+            self.assertEqual(
+                result["error"]["code"], "VALIDATION_ERROR", repr(bad)
+            )
+
+    def test_limit_type_rejected(self):
+        # bool ist Subtyp von int — darf nicht als 1 akzeptiert werden.
+        for bad in (True, False, "50", 1.5, 2.0, [1], {"n": 1}):
+            result = self.gw.list_tasks(
+                self._list_request(limit=bad)
+            )
+            self.assertEqual(result["ok"], False, repr(bad))
+            self.assertEqual(
+                result["error"]["code"], "VALIDATION_ERROR", repr(bad)
+            )
+
+    # -- Validierung: cursor -----------------------------------------------
+
+    def test_cursor_must_be_object(self):
+        for bad in ("cursor", 42, ["x"], True):
+            result = self.gw.list_tasks(
+                self._list_request(cursor=bad)
+            )
+            self.assertEqual(result["ok"], False, repr(bad))
+            self.assertEqual(
+                result["error"]["code"], "VALIDATION_ERROR", repr(bad)
+            )
+
+    def test_cursor_missing_fields_rejected(self):
+        for bad in ({}, {"created_at": "x"}, {"task_id": "y"}):
+            result = self.gw.list_tasks(
+                self._list_request(cursor=bad)
+            )
+            self.assertEqual(result["ok"], False, repr(bad))
+            self.assertEqual(
+                result["error"]["code"], "VALIDATION_ERROR", repr(bad)
+            )
+
+    def test_cursor_unknown_field_rejected(self):
+        cursor = self._cursor_for()
+        cursor["extra"] = 1
+        result = self.gw.list_tasks(self._list_request(cursor=cursor))
+        self.assertEqual(result["error"]["code"], "UNKNOWN_FIELD")
+
+    def test_cursor_created_at_is_opaque_position_marker(self):
+        # Spec §3 (revised): created_at ist ein opaker Positionsmarker —
+        # jede nicht-leere Zeichenkette ist eine gültige Position. Es gibt
+        # bewusst keine Formatprüfung mehr; der Stringvergleich in SQL
+        # arbeitet auf dem gespeicherten Wert.
+        valid = self._cursor_for()
+        for value in (
+            "garbage",
+            "not-a-date",
+            valid["created_at"].replace("+00:00", "Z"),
+            valid["created_at"].replace("+00:00", "+02:00"),
+            valid["created_at"].replace("+00:00", ""),
+            "2026-12-20T00:00:00+00:00",  # keine Mikrosekunden
+            "2026-12-20 00:00:00.000000+00:00",
+            "0",  # sortiert vor allen ISO-Werten → deterministische Position
+        ):
+            cursor = {"created_at": value, "task_id": valid["task_id"]}
+            result = self.gw.list_tasks(self._list_request(cursor=cursor))
+            self.assertEqual(result.get("kind"), "TASK_LIST", repr(value))
+            self.assertNotIn("error", result)
+
+    def test_cursor_created_at_still_requires_nonempty_string(self):
+        created_at = self._cursor_for()["created_at"]
+        for bad in ("", 123, None, ["x"], {"id": "x"}, True):
+            cursor = {"created_at": bad, "task_id": "sometask"}
+            result = self.gw.list_tasks(self._list_request(cursor=cursor))
+            self.assertEqual(result["ok"], False, repr(bad))
+            self.assertEqual(
+                result["error"]["code"], "VALIDATION_ERROR", repr(bad)
+            )
+
+    def test_legacy_cursor_roundtrip_regression(self):
+        """Regressionstest für den entferntem Kanonizitäts-Check:
+        Eine Legacy-Row mit nicht-kanonischem created_at steht als
+        letzter Eintrag einer Seite mit has_more=true; der emittierte
+        next_cursor muss 1:1 akzeptiert werden und die Folgeseite liefern.
+        """
+        # Legacy-Format ohne Mikrosekunden (test_rsm.py:737 Fixture-Stil).
+        # "2026-12-20T00:00:00+00:00" sortiert VOR dem kanonischen
+        # "2026-12-20T00:00:00.000000+00:00" ('+' < '.'), d.h. die
+        # Legacy-Row ist bei limit=1 die erste (und einzige) Zeile der
+        # Seite — der kritische Page-Boundary-Fall.
+        self.store.connection.execute(
+            "INSERT INTO tasks VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                "legacy-task", "legacy", "ACTIVE",
+                "2026-12-20T00:00:00+00:00",
+                "2026-12-20T00:00:00+00:00", 1,
+            ),
+        )
+        self.store.connection.commit()
+
+        first = self.gw.list_tasks(self._list_request(limit=1))
+        self.assertEqual(first["count"], 1)
+        self.assertIs(first["has_more"], True)
+        self.assertEqual(first["tasks"][0]["task_id"], "legacy-task")
+        # next_cursor trägt den rohen Speicherwert — nicht canonical.
+        self.assertEqual(
+            first["next_cursor"]["created_at"],
+            "2026-12-20T00:00:00+00:00",
+        )
+
+        second = self.gw.list_tasks(
+            self._list_request(limit=1, cursor=first["next_cursor"])
+        )
+        # Kein VALIDATION_ERROR, kein Dead-End: die kanonischen Tasks
+        # sind über den Legacy-Cursor erreichbar.
+        self.assertEqual(second.get("kind"), "TASK_LIST")
+        self.assertEqual(second["tasks"][0]["task_id"], self.task_id)
+
+        # Vollständiger Walk einsammelt alle Tasks genau einmal.
+        seen = [first["tasks"][0]["task_id"]]
+        cursor = first["next_cursor"]
+        while True:
+            page = self.gw.list_tasks(
+                self._list_request(limit=1, cursor=cursor)
+            )
+            seen.extend(t["task_id"] for t in page["tasks"])
+            if not page["has_more"]:
+                break
+            cursor = page["next_cursor"]
+        self.assertEqual(len(seen), len(set(seen)))
+        self.assertEqual(sorted(seen), sorted(self._all_task_ids()))
+
+    def test_cursor_task_id_must_be_nonempty_string(self):
+        created_at = self._cursor_for()["created_at"]
+        for bad in ("", 123, None, ["x"], {"id": "x"}):
+            cursor = {"created_at": created_at, "task_id": bad}
+            result = self.gw.list_tasks(self._list_request(cursor=cursor))
+            self.assertEqual(result["ok"], False, repr(bad))
+            self.assertEqual(
+                result["error"]["code"], "VALIDATION_ERROR", repr(bad)
+            )
+
+    def test_structurally_invalid_cursor_never_falls_back_to_first_page(self):
+        # Strukturverletzungen (keine Objekte, fehlende Member) dürfen
+        # nicht stillschweigend Seite 1 liefern — es muss ein
+        # Fehlerdokument zurückkommen. Inhaltlich beliebige
+        # created_at-Strings sind dagegen gültige Positionen (§3).
+        for bad_cursor in (
+            "garbage",
+            42,
+            ["x"],
+            {"created_at": "x"},  # task_id fehlt
+        ):
+            result = self.gw.list_tasks(
+                self._list_request(cursor=bad_cursor)
+            )
+            self.assertEqual(result["ok"], False, repr(bad_cursor))
+            self.assertNotEqual(result.get("kind"), "TASK_LIST")
+
+    # -- Validierung: Request-Ebene ----------------------------------------
+
+    def test_unknown_request_field_rejected(self):
+        result = self.gw.list_tasks(self._list_request(extra=1))
+        self.assertEqual(result["error"]["code"], "UNKNOWN_FIELD")
+
+    def test_unsupported_schema_version_rejected(self):
+        for version in (0, 2, -1):
+            result = self.gw.list_tasks(
+                self._list_request(schema_version=version)
+            )
+            self.assertEqual(
+                result["error"]["code"], "UNSUPPORTED_SCHEMA_VERSION",
+                repr(version),
+            )
+        for version in ("1", 1.0, True, None):
+            result = self.gw.list_tasks(
+                self._list_request(schema_version=version)
+            )
+            self.assertEqual(
+                result["error"]["code"], "VALIDATION_ERROR",
+                repr(version),
+            )
+
+    def test_invalid_json_rejected(self):
+        result = self.gw.list_tasks("{not json")
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+
+    def test_duplicate_keys_rejected(self):
+        text = '{"schema_version":1,"limit":5,"limit":2}'
+        json.loads(text)
+        for payload in (text, text.encode("utf-8")):
+            with self.subTest(kind=type(payload).__name__):
+                result = self.gw.list_tasks(payload)
+                self.assertEqual(result["ok"], False)
+                self.assertEqual(
+                    result["error"]["code"], "VALIDATION_ERROR"
+                )
+                self.assertIn("duplicate", result["error"]["message"])
+
+    def test_non_object_root_rejected(self):
+        for text in ("[1,2]", '"text"', "42", "null", "true"):
+            result = self.gw.list_tasks(text)
+            self.assertEqual(result["ok"], False, text)
+            self.assertEqual(
+                result["error"]["code"], "VALIDATION_ERROR", text
+            )
+
+    def test_nan_and_infinity_rejected(self):
+        for literal in ("NaN", "Infinity", "-Infinity"):
+            text = '{"schema_version":1,"probe":' + literal + "}"
+            result = self.gw.list_tasks(text)
+            self.assertEqual(
+                result["error"]["code"], "VALIDATION_ERROR", literal
+            )
+
+    def test_oversized_request_rejected(self):
+        gw = AgentGateway(
+            self.rsm, limits=ContextLimits(max_request_bytes=64)
+        )
+        payload = " " * 64 + json.dumps(self._list_request())
+        result = gw.list_tasks(payload)
+        self.assertEqual(result["error"]["code"], "REQUEST_TOO_LARGE")
+
+    # -- Fehlerabbildung ----------------------------------------------------
+
+    def test_storage_error_mapped(self):
+        from rsm.errors import StorageError
+
+        with patch.object(
+            self.rsm, "list_tasks",
+            side_effect=StorageError("disk"),
+        ):
+            result = self.gw.list_tasks(self._list_request())
+        self.assertEqual(result["error"]["code"], "STORAGE_ERROR")
+
+    def test_unexpected_error_is_internal(self):
+        sensitive = "/secret/path/list-tasks"
+        with patch.object(
+            self.rsm, "list_tasks",
+            side_effect=RuntimeError(sensitive),
+        ):
+            result = self.gw.list_tasks(self._list_request())
+        self.assertEqual(result["error"]["code"], "INTERNAL_ERROR")
+        self.assertNotIn(sensitive, json.dumps(result))
+
+
 if __name__ == "__main__":
     unittest.main()

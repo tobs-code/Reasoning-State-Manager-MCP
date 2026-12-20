@@ -40,7 +40,7 @@ def build_server(
     *,
     limits: "ContextLimits | None" = None,
 ) -> Any:
-    """Erzeugt den MCP-Server mit genau fünf RSM-Tools.
+    """Erzeugt den MCP-Server mit genau sechs RSM-Tools.
 
     Args:
         manager: ReasoningStateManager für den AgentGateway.
@@ -70,7 +70,7 @@ def build_server(
         name="rsm-request-contract",
         title="RSM MCP Request Contract",
         description=(
-            "Complete request and response contract for the five RSM MCP "
+            "Complete request and response contract for the six RSM MCP "
             "tools, including request schemas, JSON examples, idempotency, "
             "submit/execute semantics, and error codes."
         ),
@@ -187,6 +187,57 @@ def build_server(
         return gateway.verify_replay(request)
 
     @server.tool()
+    def rsm_list_tasks(request: str) -> dict:
+        """Lists RSM tasks for discovery, in deterministic keyset pages.
+
+        `request` is a JSON-serialized ListTasksRequest document — a
+        single JSON object with `schema_version` (must be 1), an optional
+        `limit` (integer 1..1000, default 100) and an optional `cursor`
+        object `{created_at, task_id}` taken verbatim from a previous
+        response's `next_cursor`. Duplicate keys, NaN/Infinity, and
+        non-object roots are rejected.
+
+        Tasks are returned in `(created_at, task_id)` ascending order.
+        Each entry carries only discovery fields: `task_id`, `title`,
+        `status`, `created_at`, `updated_at`, `last_event_seq` — no
+        items, evidence, links, relationships or event history. The
+        response reports `kind: "TASK_LIST"`, `count` (entries returned,
+        never a total), `limit`, `has_more`, `next_cursor`,
+        `consistency: "single_read_snapshot"`, `contract_versions`, a
+        `trust` block, and `limitations`.
+
+        `has_more` is determined inside the same read snapshot by an
+        internal `limit + 1` probe; `next_cursor` is derived exclusively
+        from the last returned entry — never from the probe row. The
+        cursor's `created_at` is an opaque position marker: echo
+        `next_cursor` verbatim, including non-canonical stored values
+        from legacy rows. Structural violations (missing/extra members,
+        empty or non-string values) are rejected with
+        `VALIDATION_ERROR`; a malformed cursor never falls back to the
+        first page.
+
+        Pagination is best-effort across calls: each request reads one
+        consistent snapshot, but no snapshot is held between requests.
+        A task created during pagination may appear in a later page, and
+        a task whose `(created_at, task_id)` sort key is at or before the
+        supplied cursor at commit time may never be listed. There is no
+        ordering or completeness guarantee spanning multiple responses.
+
+        Read-only: a successful call never mutates tasks or any other
+        state, writes no events, and records no idempotency entries.
+        This is a discovery listing only — presence in the result is not
+        a recommendation, approval, or assessment of task relevance. This
+        tool grants no additional authorization or authentication; all
+        validation happens in the gateway and core.
+
+        The complete request and response contract is available as the
+        read-only MCP resource `rsm://docs/request-contract/v1`. Read it
+        before constructing unfamiliar requests. Reading the resource does
+        not constitute approval or authorization.
+        """
+        return gateway.list_tasks(request)
+
+    @server.tool()
     def rsm_submit_change_request(request: str) -> dict:
         """Validates a proposed change request without executing it.
 
@@ -293,9 +344,10 @@ def main(argv: list[str] | None = None) -> int:
     """
     parser = argparse.ArgumentParser(
         prog="rsm-mcp",
-        description="RSM MCP-Server (stdio). Exponiert genau fünf Tools: "
+        description="RSM MCP-Server (stdio). Exponiert genau sechs Tools: "
         "rsm_create_task, rsm_get_context, rsm_verify_replay, "
-        "rsm_submit_change_request und rsm_execute_change_request.",
+        "rsm_list_tasks, rsm_submit_change_request und "
+        "rsm_execute_change_request.",
     )
     parser.add_argument(
         "--db",

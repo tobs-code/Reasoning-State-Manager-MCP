@@ -203,6 +203,18 @@ class ReplayResult:
     consistent: bool
 
 
+class TaskListPage(NamedTuple):
+    """Read-only Ergebnis eines ``list_tasks``-Keyset-Seitenabrufs.
+
+    ``tasks`` enthält höchstens ``limit`` Einträge; ``has_more`` signalisiert,
+    dass innerhalb desselben Read-Snapshots mindestens eine weitere Zeile
+    existiert. Die ``limit + 1``-Sondenzeile ist bereits entfernt.
+    """
+
+    tasks: tuple[dict[str, Any], ...]
+    has_more: bool
+
+
 class ReplayRecord(NamedTuple):
     """Read-only Ergebnis der Core-Idempotenz-Replay-Probe (Schritt 2).
 
