@@ -724,13 +724,97 @@ class SubmitSchemaTests(AgentGatewayBase):
         )
         self.assertEqual(result["error"]["code"], "UNKNOWN_FIELD")
 
-    def test_idempotency_key_forbidden_at_top_level(self):
-        result = self.gw.submit_change_request(
+    def test_idempotency_key_accepted_at_top_level(self):
+        """idempotency_key ist nun vertragsgemäßes Feld (Schritt 4, OQ-7).
+
+        Der Key wird akzeptiert, aber fachlich ignoriert: request_hash und
+        validation_id bleiben identisch zum Request ohne Key.
+        """
+        with_key = self.gw.submit_change_request(
             self._change_request(
-                "ADD_ITEM", self._add_item_fields(), idempotency_key="x"
+                "ADD_ITEM", self._add_item_fields(), idempotency_key="key-1"
             )
         )
-        self.assertEqual(result["error"]["code"], "UNKNOWN_FIELD")
+        without_key = self.gw.submit_change_request(
+            self._change_request("ADD_ITEM", self._add_item_fields())
+        )
+        self.assertIn("checks", with_key)
+        self.assertNotIn("error", with_key)
+        self.assertEqual(with_key["request_hash"], without_key["request_hash"])
+        self.assertEqual(with_key["validation_id"], without_key["validation_id"])
+
+    def test_idempotency_key_null_accepted(self):
+        result = self.gw.submit_change_request(
+            self._change_request(
+                "ADD_ITEM", self._add_item_fields(), idempotency_key=None
+            )
+        )
+        self.assertIn("checks", result)
+        self.assertNotIn("error", result)
+
+    def test_idempotency_key_invalid_values_rejected(self):
+        for bad in ("", "   ", 123, True, {}, [], 1.5):
+            result = self.gw.submit_change_request(
+                self._change_request(
+                    "ADD_ITEM", self._add_item_fields(), idempotency_key=bad
+                )
+            )
+            self.assertEqual(
+                result["error"]["code"], "VALIDATION_ERROR", repr(bad)
+            )
+
+    def test_idempotency_key_does_not_mutate_or_probe(self):
+        """submit_change_request bleibt reine Validierung: keine Events,
+        keine Projektionsänderung, keine Idempotenz-Records."""
+        def counts():
+            return (
+                self.store.connection.execute("SELECT COUNT(*) c FROM events").fetchone()["c"],
+                self.store.connection.execute("SELECT COUNT(*) c FROM items").fetchone()["c"],
+                self.store.connection.execute("SELECT COUNT(*) c FROM idempotency_records").fetchone()["c"],
+            )
+        before = counts()
+        result = self.gw.submit_change_request(
+            self._change_request(
+                "ADD_ITEM", self._add_item_fields(), idempotency_key="key-x"
+            )
+        )
+        self.assertIn("checks", result)
+        self.assertEqual(before, counts())
+
+    def test_resolve_idempotency_key_explicit_passthrough(self):
+        from rsm.agent import _resolve_idempotency_key
+        req = self.gw._validate_change_request(
+            self._change_request(
+                "ADD_ITEM", self._add_item_fields(), idempotency_key="explicit-1"
+            )
+        )
+        self.assertEqual(_resolve_idempotency_key(req), "explicit-1")
+
+    def test_resolve_idempotency_key_default_deterministic(self):
+        """Fehlender Key -> agent:-Default, identisch zum Envelope-Mechanismus."""
+        from rsm.agent import _resolve_idempotency_key
+        doc = self._change_request("ADD_ITEM", self._add_item_fields())
+        req = self.gw._validate_change_request(doc)
+        resolved = _resolve_idempotency_key(req)
+        self.assertTrue(resolved.startswith("agent:"))
+        # Deterministisch: erneute Validierung + Auflösung liefert gleichen Key.
+        req2 = self.gw._validate_change_request(doc)
+        self.assertEqual(resolved, _resolve_idempotency_key(req2))
+        # Default entspricht dem suggested_idempotency_key des Envelopes.
+        result = self.gw.submit_change_request(doc)
+        self.assertEqual(
+            resolved, result["execution_envelope"]["suggested_idempotency_key"]
+        )
+
+    def test_resolve_idempotency_key_null_uses_default(self):
+        from rsm.agent import _resolve_idempotency_key
+        req = self.gw._validate_change_request(
+            self._change_request(
+                "ADD_ITEM", self._add_item_fields(), idempotency_key=None
+            )
+        )
+        resolved = _resolve_idempotency_key(req)
+        self.assertTrue(resolved.startswith("agent:"))
 
     def test_create_task_not_supported(self):
         result = self.gw.submit_change_request(

@@ -221,6 +221,7 @@ _CHANGE_REQUEST_FIELDS = {
     "based_on",
     "fields",
     "handoff",
+    "idempotency_key",
 }
 _CONTEXT_REQUEST_FIELDS = {
     "schema_version",
@@ -783,6 +784,13 @@ class AgentGateway:
         actor = _require_str(doc, "actor")
         if not actor.strip() or len(actor) > 128:
             raise _Reject("VALIDATION_ERROR", "actor must be 1-128 chars")
+        idempotency_key = doc.get("idempotency_key")
+        if idempotency_key is not None and (
+            type(idempotency_key) is not str or not idempotency_key.strip()
+        ):
+            raise _Reject(
+                "VALIDATION_ERROR", "idempotency_key must be a non-empty str"
+            )
 
         fields = doc.get("fields")
         if not isinstance(fields, dict):
@@ -808,6 +816,7 @@ class AgentGateway:
             "based_on": based_on,
             "fields": checked_fields,
             "handoff": handoff,
+            "idempotency_key": idempotency_key,
             "_request_doc": doc,
         }
 
@@ -1049,6 +1058,25 @@ def _canonical_request(req: dict[str, Any]) -> dict[str, Any]:
         raw = req["_request_doc"].get("handoff")
         document["handoff"] = raw if isinstance(raw, dict) else {}
     return document
+
+
+def _resolve_idempotency_key(req: dict[str, Any]) -> str:
+    """Expliziter Caller-Key oder deterministischer ``agent:``-Default.
+
+    Der Default ist bit-genau derselbe Mechanismus wie
+    ``suggested_idempotency_key`` in ``_execution_envelope``. Der Key ist
+    bewusst nicht Teil von ``_canonical_request`` (sonst würde der
+    Gateway-``request_hash`` rekursiv von sich selbst abhängen).
+    """
+    explicit = req.get("idempotency_key")
+    if explicit is not None:
+        return explicit
+    return "agent:" + request_hash(
+        {
+            "domain": "rsm.phase8.idem_key.v1",
+            "request_hash": request_hash(_canonical_request(req)),
+        }
+    )
 
 
 def _execution_envelope(
