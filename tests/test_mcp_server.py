@@ -577,6 +577,54 @@ class MCPServerTests(unittest.TestCase):
         ]
         self.assertEqual(len(matches), 1)
 
+    def test_execute_replay_returns_original_response_not_live_state(self):
+        doc = self._execute_doc(
+            key="k-replay-stale",
+            fields=self._add_item_fields(content="replay-stale"),
+        )
+        first = self._call(
+            "rsm_execute_change_request", {"request": json.dumps(doc)}
+        )
+        self.assertTrue(first["executed"])
+        item_id = first["result"]["item_id"]
+
+        trans = self._change_request(
+            "TRANSITION_ITEM",
+            {
+                "item_id": item_id,
+                "expected_version": 1,
+                "target_status": "UNDER_REVIEW",
+                "reason": "review",
+            },
+        )
+        trans["idempotency_key"] = "k-transition"
+        moved = self._call(
+            "rsm_execute_change_request", {"request": json.dumps(trans)}
+        )
+        self.assertTrue(moved["executed"])
+
+        second = self._call(
+            "rsm_execute_change_request", {"request": json.dumps(doc)}
+        )
+        self.assertFalse(second["executed"])
+        self.assertTrue(second["replayed"])
+        # Replay liefert die gespeicherte Original-Response, nicht den
+        # aktuellen Zustand des Items.
+        self.assertEqual(second["result"], first["result"])
+        self.assertEqual(second["result"]["status"], "ACTIVE")
+        self.assertEqual(second["result"]["version"], 1)
+
+        ctx = self._call(
+            "rsm_get_context", {"request": json.dumps(self._context_request())}
+        )
+        live = next(i for i in ctx["items"] if i["item_id"] == item_id)
+        self.assertEqual(live["status"], "UNDER_REVIEW")
+        self.assertEqual(live["version"], 2)
+        # Das Replay erzeugt weder Event noch Sequenz-Fortschritt.
+        self.assertEqual(ctx["snapshot_sequence"], moved["executed_at_sequence"])
+        events = self.rsm.get_events(task_id=self.task_id)
+        self.assertEqual(events[-1]["event_seq"], moved["executed_at_sequence"])
+
     # -- rsm_create_task ---------------------------------------------------
 
     def _create_doc(self, key: str | None = None, **overrides) -> dict:

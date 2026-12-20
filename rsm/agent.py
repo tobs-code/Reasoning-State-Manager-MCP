@@ -617,10 +617,10 @@ class AgentGateway:
             evaluated_at,
         )
         context_ref_result = (
-            ("NOT_VERIFIABLE", "context_id ist deklarativ; kein Context-Store, "
-             "kein Originaldokument zur inhaltlichen Prüfung")
+            ("NOT_VERIFIABLE", "context_id is declarative; no context store "
+             "or original document available for content verification")
             if based_on and based_on.get("context_id") is not None
-            else ("NOT_APPLICABLE", "kein based_on.context_id")
+            else ("NOT_APPLICABLE", "no based_on.context_id")
         )
 
         core_failure: tuple[str, str, str] | None = None
@@ -881,10 +881,10 @@ class AgentGateway:
             evaluated_at,
         )
         context_ref_result = (
-            ("NOT_VERIFIABLE", "context_id ist deklarativ; kein Context-Store, "
-             "kein Originaldokument zur inhaltlichen Prüfung")
+            ("NOT_VERIFIABLE", "context_id is declarative; no context store "
+             "or original document available for content verification")
             if based_on and based_on.get("context_id") is not None
-            else ("NOT_APPLICABLE", "kein based_on.context_id")
+            else ("NOT_APPLICABLE", "no based_on.context_id")
         )
 
         core_ok = True

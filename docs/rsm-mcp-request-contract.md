@@ -375,8 +375,12 @@ Allowed transitions depend on `item_type` (see `rsm/transitions.py`):
 `REJECTED` and `INVALIDATED` are terminal in the current matrix (`RESOLVED` can
 return to `ACTIVE` only for `item_type=OPEN`). Note: `OPEN` is an `item_type`,
 **not** an item status — every new item starts with `status="ACTIVE"`. `reason`
-is mandatory for every transition (empty/missing → `MISSING_EVIDENCE_OR_REASON`),
-which also satisfies the support requirement for final statuses
+is mandatory for every transition: a missing, non-string, or empty/blank
+`reason` is rejected by the gateway with `VALIDATION_ERROR` before core
+validation runs. The core-level code `MISSING_EVIDENCE_OR_REASON` exists as a
+defensive invariant for direct core calls, but it is **not reachable through
+this MCP interface** — the gateway field validation always fires first.
+A non-empty `reason` also satisfies the support requirement for final statuses
 (`CONFIRMED`, `REJECTED`, `INVALIDATED`, `RESOLVED`); `evidence_refs` remain
 optional but are the auditable way to attach supporting evidence.
 
@@ -456,8 +460,17 @@ structural consistency check (`APPROVED_CONSISTENT` — **not** authorization).
 
 - Scope: `(operation, idempotency_key)` where `operation` is the **core
   method name** (`add_item`, `apply_transition`, …), not the wire name.
-- Same key + same normalized request → stored response replayed
-  (`replayed=true`, `executed=false`).
+- Same key + same normalized request → the **stored original response** is
+  replayed (`replayed=true`, `executed=false`). The replay does **not** perform
+  a fresh read of the object: `result` describes the entity as it was
+  immediately after the original operation, and may be stale relative to
+  current state if the object changed since (e.g. an item later transitioned).
+  `executed=false` on a replay does not mean the original operation failed.
+  Use `rsm_get_context` for current state. Example: `ADD_ITEM` returns an item
+  with `status="ACTIVE"`, `version=1`; after a later `TRANSITION_ITEM` the same
+  `ADD_ITEM` request replayed with the same key still returns
+  `status="ACTIVE"`, `version=1` — while `rsm_get_context` shows the live
+  status/version.
 - Same key + different request → `IDEMPOTENCY_CONFLICT`.
 - No explicit key → deterministic `agent:`-derived key (also suggested as
   `suggested_idempotency_key` in a successful submit's `execution_envelope`).
@@ -481,7 +494,7 @@ structural consistency check (`APPROVED_CONSISTENT` — **not** authorization).
 | `ITEM_NOT_FOUND` / `EVIDENCE_NOT_FOUND` / `RELATIONSHIP_NOT_FOUND` | Referenced object not in the task snapshot (submit/execute gates) or not found (core) |
 | `VERSION_CONFLICT` | `expected_version` mismatch |
 | `INVALID_TRANSITION` | Transition not allowed for the item type/status pair |
-| `MISSING_EVIDENCE_OR_REASON` | Final-state transition lacks support |
+| `MISSING_EVIDENCE_OR_REASON` | Core-level defensive invariant; **not reachable via this MCP interface** — the gateway rejects an empty/missing `reason` earlier with `VALIDATION_ERROR` |
 | `DUPLICATE_RELATION` | Duplicate item–evidence link |
 | `DUPLICATE_RELATIONSHIP` | Duplicate active relationship |
 | `INVALID_RELATIONSHIP_CHANGE` | Direction-class change attempted |
