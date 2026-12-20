@@ -216,6 +216,8 @@ class ReasoningStateManager:
         content = self._text(content, "content")
         provenance = self._json_object(provenance)
         metadata = self._json_object(metadata)
+        if locator is not None and type(locator) is not str:
+            raise ValidationError("locator must be a string or None")
         request = {"task_id": task_id, "kind": kind, "content": content, "locator": locator, "provenance": provenance, "metadata": metadata}
         with self.store.transaction() as conn:
             old = self._idempotent(conn, "add_evidence", idempotency_key, request)
