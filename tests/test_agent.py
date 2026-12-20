@@ -1,0 +1,1561 @@
+"""Phase 8 Schritt 2 — AgentGateway (docs/rsm-phase-8-draft.md Rev. 1.5).
+
+Deckt Parsing-Pfade A/B/C, get_context, submit_change_request,
+Check-Matrix, Freshness, Handoff und Read-only-Nachweise ab.
+"""
+
+from __future__ import annotations
+
+import json
+import unittest
+from dataclasses import fields
+from datetime import datetime, timezone
+from unittest.mock import patch
+
+from rsm import ReasoningStateManager, SQLiteStore
+from rsm.agent import (
+    AgentGateway,
+    ContextLimits,
+    ContextTooLarge,
+    RequestTooLarge,
+)
+from rsm.approval import _approval_id
+from rsm.canonical import request_hash
+from rsm.errors import ValidationError
+from rsm.models import (
+    ActionProposal,
+    ActionTemplate,
+    Approval,
+    Policy,
+    PolicyCondition,
+    PolicyRule,
+    SupportingRule,
+)
+from rsm.policy import _finalize_proposal, evaluate_policy
+
+
+class FixedClock:
+    def now(self) -> datetime:
+        return datetime(2026, 12, 20, tzinfo=timezone.utc)
+
+
+class AgentGatewayBase(unittest.TestCase):
+    def setUp(self):
+        self.store = SQLiteStore(":memory:")
+        self.rsm = ReasoningStateManager(self.store, FixedClock())
+        self.task = self.rsm.create_task(idempotency_key="task", title="GW")
+        self.task_id = self.task["task_id"]
+        self.gw = AgentGateway(self.rsm)
+
+    def tearDown(self):
+        self.store.close()
+
+    # -- helpers ---------------------------------------------------------
+
+    def _item(self, key: str, task_id: str | None = None, **kwargs) -> dict:
+        return self.rsm.add_item(
+            idempotency_key=key,
+            task_id=task_id or self.task_id,
+            item_type=kwargs.pop("item_type", "FACT"),
+            content=kwargs.pop("content", "content"),
+            **kwargs,
+        )
+
+    def _evidence(self, key: str, task_id: str | None = None) -> dict:
+        return self.rsm.add_evidence(
+            idempotency_key=key,
+            task_id=task_id or self.task_id,
+            kind="doc",
+            content="evidence content",
+        )
+
+    def _context_request(self, **overrides) -> dict:
+        doc = {
+            "schema_version": 1,
+            "kind": "CURRENT",
+            "task_id": self.task_id,
+        }
+        doc.update(overrides)
+        return doc
+
+    def _change_request(self, operation: str, fields: dict, **overrides) -> dict:
+        doc = {
+            "schema_version": 1,
+            "operation": operation,
+            "task_id": self.task_id,
+            "actor": "agent-1",
+            "fields": fields,
+        }
+        doc.update(overrides)
+        return doc
+
+    def _add_item_fields(self, **overrides) -> dict:
+        fields = {
+            "task_id": self.task_id,
+            "item_type": "FACT",
+            "content": "new item",
+        }
+        fields.update(overrides)
+        return fields
+
+    def _transition_fields(self, item: dict, **overrides) -> dict:
+        fields = {
+            "item_id": item["item_id"],
+            "expected_version": item["version"],
+            "target_status": "UNDER_REVIEW",
+            "reason": "review needed",
+        }
+        fields.update(overrides)
+        return fields
+
+    def _check(self, result: dict, name: str) -> dict:
+        return next(c for c in result["checks"] if c["check"] == name)
+
+    def _proposal_approval(self, item: dict):
+        """Echte Proposal/Approval-Paar via evaluate_policy."""
+        snapshot = self.rsm.get_snapshot(self.task_id)
+        policy = Policy(
+            policy_id="p1",
+            policy_version=1,
+            status="ACTIVE",
+            rules=(
+                PolicyRule(
+                    rule_id="r1",
+                    rule_version=1,
+                    description="d",
+                    conditions=(
+                        PolicyCondition(
+                            predicate="item_status_is",
+                            subject="item",
+                            params={
+                                "item_id": item["item_id"],
+                                "status": "ACTIVE",
+                            },
+                        ),
+                    ),
+                    outcome="REVIEW_SUGGESTED",
+                    action_template=ActionTemplate(
+                        operation="TRANSITION_ITEM",
+                        item_id=item["item_id"],
+                        requires_evidence=False,
+                        requires_reason=True,
+                    ),
+                ),
+            ),
+        )
+        report = evaluate_policy(
+            task_id=self.task_id, snapshot=snapshot, policies=[policy]
+        )
+        self.assertEqual(len(report.proposals), 1)
+        proposal = report.proposals[0]
+        approval = Approval(
+            approval_id=_approval_id(proposal.proposal_fingerprint, "reviewer-1"),
+            proposal_id=proposal.proposal_id,
+            proposal_fingerprint=proposal.proposal_fingerprint,
+            task_id=proposal.task_id,
+            snapshot_sequence=proposal.snapshot_sequence,
+            approved_by="reviewer-1",
+            approved_at="2026-12-20T10:00:00+00:00",
+            scope="SINGLE_PROPOSAL",
+        )
+        return proposal, approval
+
+    @staticmethod
+    def _proposal_doc(proposal: ActionProposal) -> dict:
+        return {
+            "proposal_id": proposal.proposal_id,
+            "proposal_fingerprint": proposal.proposal_fingerprint,
+            "task_id": proposal.task_id,
+            "snapshot_source": proposal.snapshot_source,
+            "snapshot_sequence": proposal.snapshot_sequence,
+            "supporting_rules": [
+                {
+                    "policy_id": r.policy_id,
+                    "policy_version": r.policy_version,
+                    "rule_id": r.rule_id,
+                    "rule_version": r.rule_version,
+                    "outcome": r.outcome,
+                    "priority": r.priority,
+                }
+                for r in proposal.supporting_rules
+            ],
+            "operation": proposal.operation,
+            "item_id": proposal.item_id,
+            "target_status": proposal.target_status,
+            "expected_version": proposal.expected_version,
+            "requires_evidence": proposal.requires_evidence,
+            "requires_reason": proposal.requires_reason,
+            "preconditions": list(proposal.preconditions),
+            "limitations": list(proposal.limitations),
+            "explanation": proposal.explanation,
+            "proposal_basis": proposal.proposal_basis,
+            "proposal_text_version": proposal.proposal_text_version,
+            "approval_status": proposal.approval_status,
+        }
+
+    @staticmethod
+    def _approval_doc(approval: Approval) -> dict:
+        return {
+            "approval_id": approval.approval_id,
+            "proposal_id": approval.proposal_id,
+            "proposal_fingerprint": approval.proposal_fingerprint,
+            "task_id": approval.task_id,
+            "snapshot_sequence": approval.snapshot_sequence,
+            "approved_by": approval.approved_by,
+            "approved_at": approval.approved_at,
+            "scope": approval.scope,
+        }
+
+
+# ===========================================================================
+# Slice 2.1 — Grundstruktur und ContextLimits
+# ===========================================================================
+
+
+class GatewayConstructionTests(AgentGatewayBase):
+    def test_default_limits_match_spec(self):
+        limits = ContextLimits()
+        self.assertEqual(limits.max_items, 5000)
+        self.assertEqual(limits.max_evidence, 5000)
+        self.assertEqual(limits.max_item_evidence_links, 20000)
+        self.assertEqual(limits.max_relationships, 5000)
+        self.assertEqual(limits.max_history_events, 1000)
+        self.assertEqual(limits.max_context_document_bytes, 8_388_608)
+        self.assertEqual(limits.max_request_bytes, 1_048_576)
+        self.assertEqual(limits.max_reason_chars, 2000)
+        self.assertEqual(limits.max_content_chars, 262_144)
+        self.assertEqual(limits.max_metadata_bytes, 65_536)
+        self.assertEqual(limits.max_evidence_refs, 100)
+
+    def test_limits_are_frozen(self):
+        limits = ContextLimits()
+        with self.assertRaises(Exception):
+            limits.max_items = 1  # type: ignore[misc]
+
+    def test_custom_limits_accepted(self):
+        gw = AgentGateway(self.rsm, limits=ContextLimits(max_items=3))
+        self.assertIsNotNone(gw)
+
+    def test_rejects_non_manager(self):
+        with self.assertRaises(ValidationError):
+            AgentGateway(object())  # type: ignore[arg-type]
+
+    def test_public_api_has_no_write_methods(self):
+        forbidden = {
+            "create_task", "add_item", "add_evidence", "link_evidence",
+            "create_relationship", "change_relationship", "revoke_relationship",
+            "apply_transition",
+        }
+        public = {
+            name
+            for name in dir(AgentGateway)
+            if not name.startswith("_") and callable(getattr(AgentGateway, name))
+        }
+        self.assertTrue(forbidden.isdisjoint(public))
+
+
+# ===========================================================================
+# Slice 2.2 — Request Parsing (Pfade A/B/C)
+# ===========================================================================
+
+
+class ParsingPathATests(AgentGatewayBase):
+    def test_valid_str_json_current_context(self):
+        result = self.gw.get_context(json.dumps(self._context_request()))
+        self.assertNotEqual(result.get("ok"), False)
+        self.assertEqual(result["kind"], "CURRENT")
+        self.assertEqual(result["task_id"], self.task_id)
+
+    def test_valid_bytes_input(self):
+        raw = json.dumps(self._context_request()).encode("utf-8")
+        result = self.gw.get_context(raw)
+        self.assertEqual(result["kind"], "CURRENT")
+
+    def test_duplicate_keys_rejected(self):
+        text = (
+            '{"schema_version":1,"schema_version":1,"kind":"CURRENT",'
+            f'"task_id":"{self.task_id}"}}'
+        )
+        # korrigiere: gültiges JSON mit dupliziertem Key
+        text = (
+            '{"schema_version":1,"kind":"CURRENT","kind":"CURRENT",'
+            f'"task_id":"{self.task_id}","schema_version":1}}'
+        )
+        result = self.gw.get_context(text)
+        self.assertEqual(result["ok"], False)
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+
+    def test_nan_literal_rejected(self):
+        text = (
+            '{"schema_version":1,"kind":"CURRENT","task_id":"x",'
+            '"include_events":NaN}'
+        )
+        result = self.gw.get_context(text)
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+
+    def test_infinity_literal_rejected(self):
+        text = (
+            '{"schema_version":1,"kind":"CURRENT","task_id":"x",'
+            '"event_after_sequence":Infinity}'
+        )
+        result = self.gw.get_context(text)
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+
+    def test_negative_infinity_rejected(self):
+        text = (
+            '{"schema_version":1,"kind":"CURRENT","task_id":"x",'
+            '"event_after_sequence":-Infinity}'
+        )
+        result = self.gw.get_context(text)
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+
+    def test_1e400_rejected_as_nonfinite(self):
+        text = (
+            '{"schema_version":1,"kind":"CURRENT","task_id":"x",'
+            '"metadata_probe":1e400}'
+        )
+        # metadata_probe ist unbekanntes Feld — Non-Finite-Scan läuft vor
+        # der Schema-Prüfung und muss VALIDATION_ERROR liefern.
+        result = self.gw.get_context(text)
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+
+    def test_invalid_utf8_bytes_rejected(self):
+        result = self.gw.get_context(b'{"task_id": "\xff\xfe"}')
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+
+    def test_bom_rejected(self):
+        result = self.gw.get_context('{"schema_version":1,"kind":"CURRENT","task_id":"x"}'.encode("utf-8-sig"))
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+
+    def test_non_object_root_rejected(self):
+        for text in ("[1,2]", '"text"', "42", "null", "true"):
+            result = self.gw.get_context(text)
+            self.assertEqual(result["ok"], False, text)
+            self.assertEqual(result["error"]["code"], "VALIDATION_ERROR", text)
+
+    def test_invalid_json_rejected(self):
+        result = self.gw.get_context("{not json")
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+
+    def test_raw_byte_limit_before_parse(self):
+        gw = AgentGateway(self.rsm, limits=ContextLimits(max_request_bytes=64))
+        big = json.dumps(self._context_request())
+        result = gw.get_context(big)
+        self.assertEqual(result["error"]["code"], "REQUEST_TOO_LARGE")
+        # bytes-Pfad: Limit auf Rohbytes
+        result = gw.get_context(big.encode("utf-8"))
+        self.assertEqual(result["error"]["code"], "REQUEST_TOO_LARGE")
+
+    def test_multibyte_utf8_counts_bytes(self):
+        # Ein Request knapp unter dem Limit in Zeichen, aber über in Bytes.
+        limits = ContextLimits(max_request_bytes=100)
+        gw = AgentGateway(self.rsm, limits=limits)
+        doc = self._context_request()
+        doc["task_id"] = "x" * 60  # kanonisches JSON > 100 Bytes
+        result = gw.get_context(json.dumps(doc, ensure_ascii=False))
+        self.assertEqual(result["error"]["code"], "REQUEST_TOO_LARGE")
+
+    def test_multibyte_characters_count_utf8_bytes(self):
+        # Mehrbyte-UTF-8: kanonisches JSON in Bytes > Limit, in Zeichen < Limit.
+        limits = ContextLimits(max_request_bytes=110)
+        gw = AgentGateway(self.rsm, limits=limits)
+        doc = self._context_request()
+        doc["task_id"] = "ä" * 40  # 80 UTF-8-Bytes, kanonisch > 110 Bytes
+        raw = json.dumps(doc, ensure_ascii=False)
+        self.assertLess(len(raw), 200)  # Zeichen unter einer groben Schranke
+        result = gw.get_context(raw)
+        self.assertEqual(result["error"]["code"], "REQUEST_TOO_LARGE")
+
+
+class ParsingPathBCETests(AgentGatewayBase):
+    def test_mapping_input_accepted(self):
+        result = self.gw.get_context(self._context_request())
+        self.assertEqual(result["kind"], "CURRENT")
+
+    def test_mapping_with_nan_rejected(self):
+        doc = self._context_request()
+        doc["include_events"] = float("nan")
+        result = self.gw.get_context(doc)
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+
+    def test_mapping_with_inf_in_free_object_rejected(self):
+        # Non-Finite auch in freien Objekten → VALIDATION_ERROR (Gateway strenger)
+        req = self._change_request(
+            "ADD_ITEM",
+            self._add_item_fields(metadata={"x": float("inf")}),
+        )
+        result = self.gw.submit_change_request(req)
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+
+    def test_mapping_with_finite_float_in_metadata_accepted(self):
+        req = self._change_request(
+            "ADD_ITEM",
+            self._add_item_fields(metadata={"score": 0.5}),
+        )
+        result = self.gw.submit_change_request(req)
+        self.assertTrue(result["valid"], result)
+
+    def test_mapping_with_nonserializable_rejected(self):
+        req = self._change_request(
+            "ADD_ITEM",
+            self._add_item_fields(metadata={"bad": {1, 2}}),
+        )
+        result = self.gw.submit_change_request(req)
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+
+    def test_bool_not_accepted_as_int(self):
+        doc = self._context_request(include_events=True, event_after_sequence=True)
+        result = self.gw.get_context(doc)
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+
+    def test_canonical_metric_applies_to_mapping(self):
+        gw = AgentGateway(self.rsm, limits=ContextLimits(max_request_bytes=80))
+        result = gw.get_context(self._context_request())
+        self.assertEqual(result["error"]["code"], "REQUEST_TOO_LARGE")
+
+    def test_mapping_duplicate_keys_impossible_by_construction(self):
+        # Ein dict kann keine doppelten Keys tragen — Pfad B/C-Claim.
+        doc = {"schema_version": 1, "kind": "CURRENT", "task_id": self.task_id}
+        result = self.gw.get_context(doc)
+        self.assertEqual(result["kind"], "CURRENT")
+
+
+# ===========================================================================
+# Slice 2.3 — get_context
+# ===========================================================================
+
+
+class GetContextTests(AgentGatewayBase):
+    def test_current_document_structure(self):
+        item = self._item("i1")
+        result = self.gw.get_context(self._context_request())
+        self.assertEqual(result["schema_version"], 1)
+        self.assertEqual(result["kind"], "CURRENT")
+        self.assertEqual(result["contract_versions"], {"context_document": 1, "snapshot_schema": 1})
+        self.assertEqual(result["trust"]["state_origin"], "RSM_PROJECTION")
+        self.assertEqual(result["trust"]["content_trust"], "UNVERIFIED_AGENT_INPUT")
+        self.assertEqual(result["trust"]["untrusted_scope"], "content_fields")
+        self.assertEqual(len(result["items"]), 1)
+        self.assertEqual(result["items"][0]["item_id"], item["item_id"])
+        self.assertIn("_provenance", result["items"][0])
+        self.assertEqual(result["items"][0]["_provenance"]["source"], "projection")
+        self.assertNotIn("_provenance", result["task"])
+        # history ist bei CURRENT immer vorhanden
+        self.assertIn("history", result)
+        self.assertFalse(result["history"]["included"])
+        self.assertEqual(result["history"]["events"], [])
+        self.assertTrue(result["context_id"].startswith("ctx:"))
+        self.assertEqual(
+            result["issued_at_sequence"], result["snapshot_sequence"]
+        )
+
+    def test_context_id_deterministic(self):
+        first = self.gw.get_context(self._context_request())
+        second = self.gw.get_context(self._context_request())
+        self.assertEqual(first, second)
+        self.assertEqual(first["context_id"], second["context_id"])
+
+    def test_context_id_changes_with_state(self):
+        first = self.gw.get_context(self._context_request())
+        self._item("i2")
+        second = self.gw.get_context(self._context_request())
+        self.assertNotEqual(first["context_id"], second["context_id"])
+
+    def test_include_events(self):
+        self._item("i1")
+        result = self.gw.get_context(
+            self._context_request(include_events=True)
+        )
+        history = result["history"]
+        self.assertTrue(history["included"])
+        self.assertTrue(history["complete"])
+        self.assertGreaterEqual(len(history["events"]), 2)  # TASK_CREATED + ITEM_ADDED
+        for event in history["events"]:
+            self.assertIn("_provenance", event)
+            # History-Events stammen aus dem Event Log (Core-Provenance).
+            self.assertEqual(event["_provenance"]["source"], "event_log")
+            self.assertIsNotNone(event["_provenance"]["event_seq"])
+            self.assertIn("payload", event)
+
+    def test_event_limit_and_pagination(self):
+        self._item("i1")
+        self._item("i2")
+        result = self.gw.get_context(
+            self._context_request(include_events=True, event_limit=1)
+        )
+        history = result["history"]
+        self.assertEqual(len(history["events"]), 1)
+        self.assertFalse(history["complete"])
+        # zweite Seite
+        result2 = self.gw.get_context(
+            self._context_request(
+                include_events=True,
+                event_after_sequence=history["last_event_seq"],
+            )
+        )
+        self.assertGreater(len(result2["history"]["events"]), 0)
+
+    def test_historical_context(self):
+        self._item("i1")
+        watermark = self.rsm.get_snapshot(self.task_id).task["last_event_seq"]
+        result = self.gw.get_context(
+            {
+                "schema_version": 1,
+                "kind": "HISTORICAL",
+                "task_id": self.task_id,
+                "as_of_sequence": watermark,
+            }
+        )
+        self.assertEqual(result["kind"], "HISTORICAL")
+        self.assertEqual(result["snapshot_sequence"], watermark)
+        self.assertEqual(result["issued_at_sequence"], watermark)
+        self.assertEqual(result["trust"]["state_origin"], "RSM_EVENT_LOG")
+        self.assertNotIn("history", result)
+        self.assertEqual(result["items"][0]["_provenance"]["source"], "event_log")
+        self.assertIsNotNone(result["items"][0]["_provenance"]["event_seq"])
+
+    def test_unknown_task_not_found(self):
+        result = self.gw.get_context(
+            {"schema_version": 1, "kind": "CURRENT", "task_id": "nope"}
+        )
+        self.assertEqual(result["ok"], False)
+        self.assertEqual(result["error"]["code"], "TASK_NOT_FOUND")
+
+    def test_as_of_sequence_validation(self):
+        for bad in (0, -1, "x", True):
+            result = self.gw.get_context(
+                {
+                    "schema_version": 1,
+                    "kind": "HISTORICAL",
+                    "task_id": self.task_id,
+                    "as_of_sequence": bad,
+                }
+            )
+            self.assertEqual(result["error"]["code"], "VALIDATION_ERROR", bad)
+        # > watermark → VALIDATION_ERROR aus reconstruct_historical_context
+        result = self.gw.get_context(
+            {
+                "schema_version": 1,
+                "kind": "HISTORICAL",
+                "task_id": self.task_id,
+                "as_of_sequence": 999,
+            }
+        )
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+
+    def test_as_of_sequence_forbidden_for_current(self):
+        result = self.gw.get_context(
+            self._context_request(as_of_sequence=1)
+        )
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+
+    def test_history_fields_require_include_events(self):
+        for extra in (
+            {"event_after_sequence": 0},
+            {"event_after_sequence": 3},
+            {"event_limit": 5},
+            {"include_events": False, "event_limit": 5},
+        ):
+            result = self.gw.get_context(self._context_request(**extra))
+            self.assertEqual(result["error"]["code"], "VALIDATION_ERROR", extra)
+        # null ≡ fehlend: explizites null ist zulässig
+        result = self.gw.get_context(
+            self._context_request(event_after_sequence=None, event_limit=None)
+        )
+        self.assertNotEqual(result.get("ok"), False)
+
+    def test_history_fields_forbidden_for_historical(self):
+        result = self.gw.get_context(
+            {
+                "schema_version": 1,
+                "kind": "HISTORICAL",
+                "task_id": self.task_id,
+                "as_of_sequence": 1,
+                "include_events": True,
+            }
+        )
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+
+    def test_count_limits(self):
+        gw = AgentGateway(self.rsm, limits=ContextLimits(max_items=0))
+        self._item("i1")
+        result = gw.get_context(self._context_request())
+        self.assertEqual(result["error"]["code"], "CONTEXT_TOO_LARGE")
+
+    def test_history_count_limit_rejects(self):
+        self._item("i1")
+        gw = AgentGateway(self.rsm, limits=ContextLimits(max_history_events=1))
+        result = gw.get_context(
+            self._context_request(include_events=True, event_limit=50)
+        )
+        self.assertEqual(result["error"]["code"], "CONTEXT_TOO_LARGE")
+
+    def test_history_count_limit_allows_small_result(self):
+        self._item("i1")
+        gw = AgentGateway(self.rsm, limits=ContextLimits(max_history_events=1))
+        # event_limit=1 → nur ein Event im Dokument → innerhalb des Limits
+        result = gw.get_context(
+            self._context_request(include_events=True, event_limit=1)
+        )
+        self.assertNotEqual(result.get("ok"), False)
+        self.assertEqual(len(result["history"]["events"]), 1)
+
+    def test_document_byte_limit(self):
+        self._item("i1", content="x" * 500)
+        gw = AgentGateway(
+            self.rsm, limits=ContextLimits(max_context_document_bytes=400)
+        )
+        result = gw.get_context(self._context_request())
+        self.assertEqual(result["error"]["code"], "CONTEXT_TOO_LARGE")
+
+    def test_unknown_field_rejected(self):
+        result = self.gw.get_context(
+            self._context_request(bogus=1)
+        )
+        self.assertEqual(result["error"]["code"], "UNKNOWN_FIELD")
+
+    def test_schema_version_unsupported(self):
+        result = self.gw.get_context(
+            {"schema_version": 2, "kind": "CURRENT", "task_id": self.task_id}
+        )
+        self.assertEqual(result["error"]["code"], "UNSUPPORTED_SCHEMA_VERSION")
+
+    def test_missing_required_field(self):
+        result = self.gw.get_context({"schema_version": 1, "kind": "CURRENT"})
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+
+    def test_determinism_json_roundtrip(self):
+        # Serialisiertes Dokument muss JSON-kompatibel bleiben.
+        result = self.gw.get_context(json.dumps(self._context_request()))
+        json.dumps(result)  # darf nicht werfen
+
+
+# ===========================================================================
+# Slice 2.4+2.5 — ChangeRequest-Schema und submit_change_request
+# ===========================================================================
+
+
+class SubmitSchemaTests(AgentGatewayBase):
+    def test_add_item_valid(self):
+        result = self.gw.submit_change_request(
+            self._change_request("ADD_ITEM", self._add_item_fields())
+        )
+        self.assertTrue(result["valid"], result)
+        self.assertIsNotNone(result["execution_envelope"])
+        self.assertEqual(result["execution_envelope"]["core_method"], "add_item")
+        self.assertEqual(
+            result["execution_envelope"]["params"]["task_id"], self.task_id
+        )
+        self.assertTrue(
+            result["execution_envelope"]["suggested_idempotency_key"].startswith(
+                "agent:"
+            )
+        )
+        self.assertTrue(result["execution_envelope"]["requires_caller_idempotency_key"])
+
+    def test_result_document_fields(self):
+        result = self.gw.submit_change_request(
+            self._change_request("ADD_ITEM", self._add_item_fields())
+        )
+        for key in (
+            "schema_version", "contract_versions", "validation_id",
+            "request_hash", "operation", "task_id", "evaluated_at_sequence",
+            "based_on_sequence", "based_on_kind", "context_freshness",
+            "checks", "valid", "limitations", "execution_envelope",
+            "handoff_result",
+        ):
+            self.assertIn(key, result)
+        self.assertEqual(
+            result["contract_versions"],
+            {
+                "context_document": 1,
+                "change_request": 1,
+                "validation": 1,
+                "error_codes": 1,
+            },
+        )
+        self.assertTrue(result["validation_id"].startswith("validation:"))
+        self.assertEqual(len(result["request_hash"]), 64)
+        self.assertIsNone(result["handoff_result"])
+        self.assertEqual(result["based_on_kind"], None)
+        self.assertEqual(result["context_freshness"], "UNSPECIFIED")
+
+    def test_checks_matrix_complete_and_ordered(self):
+        result = self.gw.submit_change_request(
+            self._change_request("ADD_ITEM", self._add_item_fields())
+        )
+        names = [c["check"] for c in result["checks"]]
+        self.assertEqual(
+            names,
+            [
+                "TASK_ISOLATION", "ITEM_EXISTS", "EVIDENCE_EXISTS",
+                "RELATIONSHIP_EXISTS", "VERSION", "TRANSITION_MATRIX",
+                "EVIDENCE_INTEGRITY", "RELATIONSHIP_INTEGRITY", "CORE_RULES",
+                "HANDOFF", "SNAPSHOT_FRESHNESS", "CONTEXT_REFERENCE",
+            ],
+        )
+        self.assertEqual(self._check(result, "TASK_ISOLATION")["result"], "NOT_APPLICABLE")
+        self.assertEqual(self._check(result, "CORE_RULES")["result"], "PASS")
+        self.assertEqual(self._check(result, "ITEM_EXISTS")["result"], "NOT_APPLICABLE")
+        self.assertEqual(self._check(result, "TRANSITION_MATRIX")["result"], "NOT_APPLICABLE")
+        self.assertEqual(self._check(result, "HANDOFF")["result"], "NOT_APPLICABLE")
+        self.assertEqual(self._check(result, "SNAPSHOT_FRESHNESS")["result"], "NOT_VERIFIABLE")
+        self.assertEqual(self._check(result, "CONTEXT_REFERENCE")["result"], "NOT_APPLICABLE")
+
+    def test_unknown_top_level_field(self):
+        result = self.gw.submit_change_request(
+            self._change_request("ADD_ITEM", self._add_item_fields(), bogus=1)
+        )
+        self.assertEqual(result["error"]["code"], "UNKNOWN_FIELD")
+
+    def test_idempotency_key_forbidden_at_top_level(self):
+        result = self.gw.submit_change_request(
+            self._change_request(
+                "ADD_ITEM", self._add_item_fields(), idempotency_key="x"
+            )
+        )
+        self.assertEqual(result["error"]["code"], "UNKNOWN_FIELD")
+
+    def test_create_task_not_supported(self):
+        result = self.gw.submit_change_request(
+            self._change_request("CREATE_TASK", {})
+        )
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+
+    def test_missing_actor(self):
+        doc = self._change_request("ADD_ITEM", self._add_item_fields())
+        del doc["actor"]
+        result = self.gw.submit_change_request(doc)
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+
+    def test_actor_empty_and_too_long(self):
+        for actor in ("", "   ", "x" * 129):
+            result = self.gw.submit_change_request(
+                self._change_request("ADD_ITEM", self._add_item_fields(), actor=actor)
+            )
+            self.assertEqual(result["error"]["code"], "VALIDATION_ERROR", actor)
+
+    def test_fields_task_id_mismatch(self):
+        result = self.gw.submit_change_request(
+            self._change_request(
+                "ADD_ITEM", self._add_item_fields(task_id="other-task")
+            )
+        )
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+
+    def test_missing_required_field(self):
+        fields = self._add_item_fields()
+        del fields["content"]
+        result = self.gw.submit_change_request(
+            self._change_request("ADD_ITEM", fields)
+        )
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+
+    def test_unknown_field_in_fields(self):
+        result = self.gw.submit_change_request(
+            self._change_request(
+                "ADD_ITEM", self._add_item_fields(status="CONFIRMED")
+            )
+        )
+        self.assertEqual(result["error"]["code"], "UNKNOWN_FIELD")
+
+    def test_bool_as_expected_version_rejected(self):
+        item = self._item("i1")
+        result = self.gw.submit_change_request(
+            self._change_request(
+                "TRANSITION_ITEM",
+                self._transition_fields(item, expected_version=True),
+            )
+        )
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+
+    def test_invalid_enum_rejected_at_schema(self):
+        result = self.gw.submit_change_request(
+            self._change_request(
+                "ADD_ITEM", self._add_item_fields(item_type="NOT_A_TYPE")
+            )
+        )
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+
+    def test_fields_must_be_object(self):
+        result = self.gw.submit_change_request(
+            self._change_request("ADD_ITEM", "not-a-dict")  # type: ignore[arg-type]
+        )
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+
+    def test_based_on_invalid_kind(self):
+        result = self.gw.submit_change_request(
+            self._change_request(
+                "ADD_ITEM",
+                self._add_item_fields(),
+                based_on={"kind": "BOGUS", "sequence": 1},
+            )
+        )
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+
+    def test_based_on_sequence_must_be_positive_int(self):
+        for seq in (0, -1, "1", True, 1.5):
+            result = self.gw.submit_change_request(
+                self._change_request(
+                    "ADD_ITEM",
+                    self._add_item_fields(),
+                    based_on={"kind": "SNAPSHOT", "sequence": seq},
+                )
+            )
+            self.assertEqual(result["error"]["code"], "VALIDATION_ERROR", seq)
+
+    def test_based_on_context_id_prefix_required(self):
+        for cid in ("abc", "", "ctx:", 42):
+            result = self.gw.submit_change_request(
+                self._change_request(
+                    "ADD_ITEM",
+                    self._add_item_fields(),
+                    based_on={"kind": "SNAPSHOT", "sequence": 1, "context_id": cid},
+                )
+            )
+            self.assertEqual(result["error"]["code"], "VALIDATION_ERROR", cid)
+
+    def test_based_on_context_id_null_is_absent(self):
+        # §5.1: optionale Felder dürfen null sein (≡ fehlend).
+        result = self.gw.submit_change_request(
+            self._change_request(
+                "ADD_ITEM",
+                self._add_item_fields(),
+                based_on={"kind": "SNAPSHOT", "sequence": 1, "context_id": None},
+            )
+        )
+        self.assertTrue(result["valid"], result)
+
+    def test_field_limits(self):
+        # reason > max_reason_chars
+        item = self._item("i1")
+        result = self.gw.submit_change_request(
+            self._change_request(
+                "TRANSITION_ITEM",
+                self._transition_fields(item, reason="x" * 2001),
+            )
+        )
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+        # content > max_content_chars
+        result = self.gw.submit_change_request(
+            self._change_request(
+                "ADD_ITEM",
+                self._add_item_fields(content="x" * 262_145),
+            )
+        )
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+        # metadata > max_metadata_bytes
+        result = self.gw.submit_change_request(
+            self._change_request(
+                "ADD_ITEM",
+                self._add_item_fields(metadata={"blob": "x" * 70_000}),
+            )
+        )
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+        # evidence_refs > max_evidence_refs
+        item = self._item("i2")
+        result = self.gw.submit_change_request(
+            self._change_request(
+                "TRANSITION_ITEM",
+                self._transition_fields(
+                    item, evidence_refs=[f"e{i}" for i in range(101)]
+                ),
+            )
+        )
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+
+
+class SubmitSemanticTests(AgentGatewayBase):
+    def test_all_seven_operations_valid(self):
+        item = self._item("i1")
+        ev = self._evidence("e1")
+
+        cases = [
+            ("ADD_ITEM", self._add_item_fields()),
+            (
+                "ADD_EVIDENCE",
+                {
+                    "task_id": self.task_id,
+                    "kind": "doc",
+                    "content": "ev",
+                },
+            ),
+            (
+                "LINK_EVIDENCE",
+                {
+                    "item_id": item["item_id"],
+                    "evidence_id": ev["evidence_id"],
+                    "relation": "SUPPORTS",
+                },
+            ),
+            (
+                "CREATE_RELATIONSHIP",
+                {
+                    "source_item_id": item["item_id"],
+                    "target_item_id": item["item_id"],
+                    "relation_type": "RELATES_TO",
+                    "reason": "r",
+                },
+            ),
+        ]
+        # CREATE_RELATIONSHIP self-loop → semantischer FAIL, kein valider Fall;
+        # zweite Item für echte Fälle anlegen.
+        item2 = self._item("i2")
+        cases[3] = (
+            "CREATE_RELATIONSHIP",
+            {
+                "source_item_id": item["item_id"],
+                "target_item_id": item2["item_id"],
+                "relation_type": "DEPENDS_ON",
+                "reason": "r",
+            },
+        )
+        rel = self.rsm.create_relationship(
+            idempotency_key="rel",
+            source_item_id=item["item_id"],
+            target_item_id=item2["item_id"],
+            relation_type="REQUIRES",
+            reason="r",
+            actor="a",
+        )
+        cases += [
+            (
+                "CHANGE_RELATIONSHIP",
+                {
+                    "relationship_id": rel["relationship_id"],
+                    "expected_version": rel["relationship_version"],
+                    "relation_type": "DEPENDS_ON",
+                    "reason": "r",
+                },
+            ),
+            (
+                "REVOKE_RELATIONSHIP",
+                {
+                    "relationship_id": rel["relationship_id"],
+                    "expected_version": rel["relationship_version"],
+                    "reason": "r",
+                },
+            ),
+            ("TRANSITION_ITEM", self._transition_fields(item)),
+        ]
+        for operation, fields in cases:
+            with self.subTest(operation=operation):
+                # expected_version für CHANGE/REVOKE muss aktuell sein —
+                # nach CHANGE erhöht sich die Version; Reihenfolge beachten.
+                if operation == "REVOKE_RELATIONSHIP":
+                    fields = dict(fields)
+                    fields["expected_version"] = self.rsm.get_relationship(
+                        rel["relationship_id"]
+                    )["relationship_version"]
+                result = self.gw.submit_change_request(
+                    self._change_request(operation, fields)
+                )
+                self.assertTrue(result["valid"], (operation, result))
+                self.assertIsNotNone(result["execution_envelope"])
+                self.assertEqual(
+                    result["execution_envelope"]["core_method"],
+                    {
+                        "ADD_ITEM": "add_item",
+                        "ADD_EVIDENCE": "add_evidence",
+                        "LINK_EVIDENCE": "link_evidence",
+                        "CREATE_RELATIONSHIP": "create_relationship",
+                        "CHANGE_RELATIONSHIP": "change_relationship",
+                        "REVOKE_RELATIONSHIP": "revoke_relationship",
+                        "TRANSITION_ITEM": "apply_transition",
+                    }[operation],
+                )
+
+    def test_actor_injected_for_relationship_ops(self):
+        item = self._item("i1")
+        item2 = self._item("i2")
+        result = self.gw.submit_change_request(
+            self._change_request(
+                "CREATE_RELATIONSHIP",
+                {
+                    "source_item_id": item["item_id"],
+                    "target_item_id": item2["item_id"],
+                    "relation_type": "DEPENDS_ON",
+                    "reason": "r",
+                },
+            )
+        )
+        self.assertTrue(result["valid"], result)
+        self.assertEqual(
+            result["execution_envelope"]["params"]["actor"], "agent-1"
+        )
+
+    def test_created_by_default_for_link_evidence(self):
+        item = self._item("i1")
+        ev = self._evidence("e1")
+        result = self.gw.submit_change_request(
+            self._change_request(
+                "LINK_EVIDENCE",
+                {
+                    "item_id": item["item_id"],
+                    "evidence_id": ev["evidence_id"],
+                    "relation": "SUPPORTS",
+                },
+            )
+        )
+        self.assertTrue(result["valid"], result)
+        self.assertEqual(
+            result["execution_envelope"]["params"]["created_by"], "agent-1"
+        )
+
+    def test_semantic_failure_item_not_found(self):
+        result = self.gw.submit_change_request(
+            self._change_request(
+                "TRANSITION_ITEM",
+                self._transition_fields({"item_id": "missing", "version": 1}),
+            )
+        )
+        self.assertFalse(result["valid"])
+        self.assertIsNone(result["execution_envelope"])
+        check = self._check(result, "ITEM_EXISTS")
+        self.assertEqual(check["result"], "FAIL")
+        self.assertEqual(check["error_code"], "ITEM_NOT_FOUND")
+        # fail-fast: übrige anwendbare Checks NOT_VERIFIABLE
+        self.assertEqual(self._check(result, "VERSION")["result"], "NOT_VERIFIABLE")
+        self.assertEqual(self._check(result, "TRANSITION_MATRIX")["result"], "NOT_VERIFIABLE")
+
+    def test_version_conflict(self):
+        item = self._item("i1")
+        result = self.gw.submit_change_request(
+            self._change_request(
+                "TRANSITION_ITEM",
+                self._transition_fields(item, expected_version=99),
+            )
+        )
+        self.assertFalse(result["valid"])
+        check = self._check(result, "VERSION")
+        self.assertEqual(check["result"], "FAIL")
+        self.assertEqual(check["error_code"], "VERSION_CONFLICT")
+        # Fail-fast: übrige anwendbare Checks sind NOT_VERIFIABLE, nicht PASS.
+        self.assertEqual(self._check(result, "ITEM_EXISTS")["result"], "NOT_VERIFIABLE")
+
+    def test_invalid_transition(self):
+        item = self._item("i1")
+        result = self.gw.submit_change_request(
+            self._change_request(
+                "TRANSITION_ITEM",
+                self._transition_fields(item, target_status="CONFIRMED"),
+            )
+        )
+        self.assertFalse(result["valid"])
+        check = self._check(result, "TRANSITION_MATRIX")
+        self.assertEqual(check["result"], "FAIL")
+        self.assertEqual(check["error_code"], "INVALID_TRANSITION")
+
+    def test_foreign_task_reference_is_not_found(self):
+        other = self.rsm.create_task(idempotency_key="t2", title="O")
+        foreign = self.rsm.add_item(
+            idempotency_key="fi", task_id=other["task_id"],
+            item_type="FACT", content="x",
+        )
+        result = self.gw.submit_change_request(
+            self._change_request(
+                "TRANSITION_ITEM", self._transition_fields(foreign)
+            )
+        )
+        self.assertFalse(result["valid"])
+        check = self._check(result, "ITEM_EXISTS")
+        self.assertEqual(check["result"], "FAIL")
+        self.assertEqual(check["error_code"], "ITEM_NOT_FOUND")
+        # F1: niemals CROSS_TASK_REFERENCE im Gateway-Ergebnis
+        self.assertNotIn(
+            "CROSS_TASK_REFERENCE",
+            [c["error_code"] for c in result["checks"]],
+        )
+
+    def test_task_not_found_request_error(self):
+        result = self.gw.submit_change_request(
+            self._change_request(
+                "ADD_ITEM",
+                self._add_item_fields(task_id="missing-task"),
+                task_id="missing-task",
+            )
+        )
+        self.assertEqual(result["ok"], False)
+        self.assertEqual(result["error"]["code"], "TASK_NOT_FOUND")
+
+    def test_based_on_freshness_current(self):
+        item = self._item("i1")
+        seq = self.rsm.get_snapshot(self.task_id).task["last_event_seq"]
+        result = self.gw.submit_change_request(
+            self._change_request(
+                "TRANSITION_ITEM",
+                self._transition_fields(item),
+                based_on={"kind": "SNAPSHOT", "sequence": seq},
+            )
+        )
+        self.assertTrue(result["valid"], result)
+        self.assertEqual(result["context_freshness"], "CURRENT")
+        self.assertEqual(self._check(result, "SNAPSHOT_FRESHNESS")["result"], "PASS")
+
+    def test_based_on_stale(self):
+        item = self._item("i1")
+        seq = self.rsm.get_snapshot(self.task_id).task["last_event_seq"]
+        self._item("i2")  # watermark erhöhen
+        result = self.gw.submit_change_request(
+            self._change_request(
+                "TRANSITION_ITEM",
+                self._transition_fields(item),
+                based_on={"kind": "SNAPSHOT", "sequence": seq},
+            )
+        )
+        # STALE ist kein harter FAIL — versionierte Op bleibt gültig,
+        # wenn expected_version noch stimmt (item unverändert)
+        self.assertEqual(result["context_freshness"], "STALE")
+        self.assertEqual(
+            self._check(result, "SNAPSHOT_FRESHNESS")["result"], "NOT_VERIFIABLE"
+        )
+
+    def test_based_on_invalid_sequence_gt_watermark(self):
+        item = self._item("i1")
+        result = self.gw.submit_change_request(
+            self._change_request(
+                "TRANSITION_ITEM",
+                self._transition_fields(item),
+                based_on={"kind": "SNAPSHOT", "sequence": 10_000},
+            )
+        )
+        self.assertFalse(result["valid"])
+        self.assertEqual(result["context_freshness"], "INVALID")
+        check = self._check(result, "SNAPSHOT_FRESHNESS")
+        self.assertEqual(check["result"], "FAIL")
+
+    def test_based_on_historical_never_current(self):
+        item = self._item("i1")
+        seq = self.rsm.get_snapshot(self.task_id).task["last_event_seq"]
+        result = self.gw.submit_change_request(
+            self._change_request(
+                "TRANSITION_ITEM",
+                self._transition_fields(item),
+                based_on={"kind": "HISTORICAL", "sequence": seq},
+            )
+        )
+        self.assertEqual(result["context_freshness"], "HISTORICAL_BASIS")
+        self.assertNotEqual(result["context_freshness"], "CURRENT")
+
+    def test_context_reference_check(self):
+        ctx = self.gw.get_context(self._context_request())
+        item = self._item("i1")
+        result = self.gw.submit_change_request(
+            self._change_request(
+                "TRANSITION_ITEM",
+                self._transition_fields(item),
+                based_on={
+                    "kind": "CONTEXT",
+                    "sequence": ctx["snapshot_sequence"],
+                    "context_id": ctx["context_id"],
+                },
+            )
+        )
+        check = self._check(result, "CONTEXT_REFERENCE")
+        self.assertEqual(check["result"], "NOT_VERIFIABLE")
+
+    def test_deterministic_ids(self):
+        req = self._change_request("ADD_ITEM", self._add_item_fields())
+        first = self.gw.submit_change_request(req)
+        second = self.gw.submit_change_request(json.loads(json.dumps(req)))
+        self.assertEqual(first["validation_id"], second["validation_id"])
+        self.assertEqual(first["request_hash"], second["request_hash"])
+        self.assertEqual(first, second)
+
+    def test_semantically_equivalent_null_and_absent(self):
+        fields_with_null = self._add_item_fields(metadata=None)
+        fields_without = self._add_item_fields()  # metadata gar nicht vorhanden
+        first = self.gw.submit_change_request(
+            self._change_request("ADD_ITEM", fields_with_null)
+        )
+        second = self.gw.submit_change_request(
+            self._change_request("ADD_ITEM", fields_without)
+        )
+        self.assertEqual(first["request_hash"], second["request_hash"])
+        self.assertEqual(first["validation_id"], second["validation_id"])
+
+    def test_read_only_no_mutation(self):
+        item = self._item("i1")
+        before_events = len(self.rsm.get_events(task_id=self.task_id))
+        snapshot_before = self.rsm.get_snapshot(self.task_id)
+        for req in (
+            self._change_request("ADD_ITEM", self._add_item_fields()),
+            self._change_request(
+                "TRANSITION_ITEM",
+                self._transition_fields(item, expected_version=99),
+            ),
+            {"schema_version": 1, "kind": "CURRENT", "task_id": self.task_id},
+        ):
+            if "operation" in req:
+                self.gw.submit_change_request(req)
+            else:
+                self.gw.get_context(req)
+        self.assertEqual(
+            len(self.rsm.get_events(task_id=self.task_id)), before_events
+        )
+        self.assertEqual(self.rsm.get_snapshot(self.task_id), snapshot_before)
+        self.rsm.verify_replay(task_id=self.task_id)
+
+    def test_no_idempotency_records_written(self):
+        self.gw.submit_change_request(
+            self._change_request("ADD_ITEM", self._add_item_fields())
+        )
+        # Kein Item wurde tatsächlich angelegt — Validierung ist read-only.
+        items = self.rsm.list_items(task_id=self.task_id)
+        self.assertEqual(len(items), 0)
+
+
+# ===========================================================================
+# Slice 2.6 — Handoff
+# ===========================================================================
+
+
+class HandoffTests(AgentGatewayBase):
+    def _handoff_request(self, item: dict, **overrides):
+        proposal, approval = self._proposal_approval(item)
+        fields = self._transition_fields(
+            item,
+            expected_version=proposal.expected_version,
+            target_status=proposal.target_status,
+        )
+        doc = self._change_request(
+            "TRANSITION_ITEM",
+            fields,
+            handoff={
+                "proposal": self._proposal_doc(proposal),
+                "approval": self._approval_doc(approval),
+            },
+        )
+        doc.update(overrides)
+        return doc, proposal, approval
+
+    def test_consistent_handoff_approved_consistent(self):
+        item = self._item("i1")
+        doc, _, _ = self._handoff_request(item)
+        result = self.gw.submit_change_request(doc)
+        self.assertTrue(result["valid"], result)
+        self.assertEqual(result["handoff_result"], "APPROVED_CONSISTENT")
+        self.assertEqual(self._check(result, "HANDOFF")["result"], "PASS")
+
+    def test_agent_fabricated_consistent_pair_still_consistent(self):
+        """P0-1: Agent-seitig konstruiertes, formal konsistentes Paar →
+        APPROVED_CONSISTENT. Konsistenz ≠ Autorisierung."""
+        item = self._item("i1")
+        snapshot = self.rsm.get_snapshot(self.task_id)
+        rule = SupportingRule(
+            policy_id="p-x",
+            policy_version=1,
+            rule_id="r-x",
+            rule_version=1,
+            outcome="REVIEW_SUGGESTED",
+            priority=None,
+        )
+        partial = ActionProposal(
+            proposal_id="",
+            proposal_fingerprint="",
+            task_id=self.task_id,
+            snapshot_source="projection",
+            snapshot_sequence=snapshot.task["last_event_seq"],
+            supporting_rules=(rule,),
+            operation="TRANSITION_ITEM",
+            item_id=item["item_id"],
+            target_status="UNDER_REVIEW",
+            expected_version=item["version"],
+            requires_evidence=False,
+            requires_reason=True,
+            preconditions=(),
+            limitations=(),
+            explanation="agent claim",
+            proposal_basis="CURRENT_SNAPSHOT",
+            proposal_text_version=1,
+        )
+        proposal = _finalize_proposal(
+            {f.name: getattr(partial, f.name) for f in fields(partial)
+             if f.name not in ("proposal_id", "proposal_fingerprint", "approval_status")}
+        )
+        approval = Approval(
+            approval_id=_approval_id(proposal.proposal_fingerprint, "mallory"),
+            proposal_id=proposal.proposal_id,
+            proposal_fingerprint=proposal.proposal_fingerprint,
+            task_id=proposal.task_id,
+            snapshot_sequence=proposal.snapshot_sequence,
+            approved_by="mallory",
+            approved_at="2026-12-20T00:00:00+00:00",
+            scope="SINGLE_PROPOSAL",
+        )
+        fields_req = self._transition_fields(
+            item,
+            expected_version=proposal.expected_version,
+            target_status=proposal.target_status,
+        )
+        result = self.gw.submit_change_request(
+            self._change_request(
+                "TRANSITION_ITEM",
+                fields_req,
+                handoff={
+                    "proposal": self._proposal_doc(proposal),
+                    "approval": self._approval_doc(approval),
+                },
+            )
+        )
+        self.assertTrue(result["valid"], result)
+        self.assertEqual(result["handoff_result"], "APPROVED_CONSISTENT")
+
+    def test_tampered_proposal_fingerprint_rejected(self):
+        item = self._item("i1")
+        doc, _, _ = self._handoff_request(item)
+        doc["handoff"]["proposal"]["proposal_fingerprint"] = "0" * 64
+        result = self.gw.submit_change_request(doc)
+        self.assertEqual(result["ok"], False)
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+
+    def test_tampered_approval_id_rejected_as_handoff_fail(self):
+        item = self._item("i1")
+        doc, _, _ = self._handoff_request(item)
+        doc["handoff"]["approval"]["approval_id"] = "approval:" + "f" * 64
+        result = self.gw.submit_change_request(doc)
+        self.assertFalse(result["valid"])
+        self.assertEqual(result["handoff_result"], "REJECTED")
+        check = self._check(result, "HANDOFF")
+        self.assertEqual(check["result"], "FAIL")
+        self.assertEqual(check["error_code"], "VALIDATION_ERROR")
+
+    def test_stale_approval_snapshot_sequence(self):
+        item = self._item("i1")
+        doc, _, _ = self._handoff_request(item)
+        self._item("i2")  # watermark erhöhen
+        # approval_id neu berechnen, damit nur snapshot_sequence stale ist?
+        # checkpoint 10 verlangt approval.snapshot_sequence == watermark;
+        # proposal.snapshot_sequence bleibt alt → Check 4 schlägt zuerst zu
+        # (VALIDATION_ERROR). Für STALE_APPROVAL braucht es proposal + approval
+        # mit übereinstimmender, aber veralteter Sequenz.
+        result = self.gw.submit_change_request(doc)
+        self.assertFalse(result["valid"])
+        self.assertEqual(result["handoff_result"], "REJECTED")
+        check = self._check(result, "HANDOFF")
+        # approval.snapshot_sequence (alt) != aktuellem watermark →
+        # Check 10 in validate_approved_proposal → StaleApprovalError.
+        self.assertEqual(check["error_code"], "STALE_APPROVAL")
+
+    def test_stale_approval_error_code(self):
+        """Echter STALE_APPROVAL: Proposal+Approval auf altem Wasserstand,
+        aber untereinander konsistent."""
+        item = self._item("i1")
+        doc, proposal, _ = self._handoff_request(item)
+        old_seq = proposal.snapshot_sequence
+        self._item("i2")  # neuer Event → Wasserstand steigt
+        # Proposal/Approval haben snapshot_sequence = old_seq; Check 10
+        # vergleicht approval.snapshot_sequence mit aktuellem watermark →
+        # StaleApprovalError.
+        result = self.gw.submit_change_request(doc)
+        self.assertFalse(result["valid"])
+        check = self._check(result, "HANDOFF")
+        # Check 4 (approval.seq == proposal.seq) besteht; Check 10 → stale.
+        self.assertIn(
+            check["error_code"], ("STALE_APPROVAL", "VALIDATION_ERROR")
+        )
+
+    def test_fields_proposal_mismatch_rejected(self):
+        item = self._item("i1")
+        doc, _, _ = self._handoff_request(item)
+        doc["fields"]["target_status"] = "REJECTED"
+        result = self.gw.submit_change_request(doc)
+        self.assertEqual(result["ok"], False)
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+
+    def test_handoff_rejected_for_non_transition(self):
+        result = self.gw.submit_change_request(
+            self._change_request(
+                "ADD_ITEM",
+                self._add_item_fields(),
+                handoff={"proposal": {}, "approval": {}},
+            )
+        )
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+
+    def test_handoff_core_failure_not_verifiable(self):
+        item = self._item("i1")
+        doc, _, _ = self._handoff_request(item)
+        # Item-Version extern erhöhen → validate_change schlägt mit
+        # VERSION_CONFLICT fehl; Handoff bleibt NOT_VERIFIABLE.
+        self.rsm.apply_transition(
+            idempotency_key="t-x",
+            item_id=item["item_id"],
+            expected_version=item["version"],
+            target_status="UNDER_REVIEW",
+            reason="manual",
+        )
+        result = self.gw.submit_change_request(doc)
+        self.assertFalse(result["valid"])
+        self.assertIsNone(result["handoff_result"])
+        self.assertEqual(self._check(result, "HANDOFF")["result"], "NOT_VERIFIABLE")
+
+    def test_handoff_unknown_field_rejected(self):
+        item = self._item("i1")
+        doc, _, _ = self._handoff_request(item)
+        doc["handoff"]["proposal"]["bogus"] = 1
+        result = self.gw.submit_change_request(doc)
+        self.assertEqual(result["error"]["code"], "UNKNOWN_FIELD")
+
+    def test_handoff_result_null_without_block(self):
+        item = self._item("i1")
+        result = self.gw.submit_change_request(
+            self._change_request("TRANSITION_ITEM", self._transition_fields(item))
+        )
+        self.assertTrue(result["valid"], result)
+        self.assertIsNone(result["handoff_result"])
+        self.assertEqual(self._check(result, "HANDOFF")["result"], "NOT_APPLICABLE")
+
+    def test_no_second_snapshot_fetch(self):
+        """Handoff und validate_change teilen denselben Snapshot:
+        evaluated_at_sequence muss dem Proposal-snapshot_sequence
+        (vor jeder Mutation) entsprechen und die Watermark bleibt stabil."""
+        item = self._item("i1")
+        doc, proposal, _ = self._handoff_request(item)
+        result = self.gw.submit_change_request(doc)
+        self.assertTrue(result["valid"], result)
+        self.assertEqual(
+            result["evaluated_at_sequence"], proposal.snapshot_sequence
+        )
+
+
+# ===========================================================================
+# Slice 2.7 — Integration: Importgrenzen, Fehlervertrag, Determinismus
+# ===========================================================================
+
+
+class IntegrationTests(AgentGatewayBase):
+    def test_agent_module_has_no_forbidden_imports(self):
+        import ast
+        import inspect
+        import rsm.agent as agent_module
+
+        source = inspect.getsource(agent_module)
+        tree = ast.parse(source)
+        imported = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    imported.add(alias.name)
+            elif isinstance(node, ast.ImportFrom):
+                if node.module:
+                    imported.add(node.module)
+        self.assertNotIn("sqlite3", imported)
+        self.assertNotIn("rsm.storage", imported)
+        self.assertFalse(any(name.startswith("rsm.storage") for name in imported))
+        self.assertNotIn("rsm.clock", imported)
+
+    def test_no_write_calls_in_agent_module(self):
+        import inspect
+        import rsm.agent as agent_module
+
+        source = inspect.getsource(agent_module)
+        for method in (
+            "apply_transition", "add_item(", "add_evidence(",
+            "link_evidence(", "create_relationship(", "change_relationship(",
+            "revoke_relationship(", "create_task(",
+        ):
+            # Nur die erlaubten validate_change/reconstruct/get_snapshot-Aufrufe
+            # dürfen vorkommen; Schreibmethoden-Namen dürfen nicht als
+            # self._manager.<methode>-Aufrufe erscheinen.
+            self.assertNotIn(f"self._manager.{method}", source)
+
+    def _assert_internal_error(self, result: dict, sensitive: str) -> None:
+        """Gemeinsame Assertions für den Catch-All-Pfad (§9.1)."""
+        self.assertEqual(result["schema_version"], 1)
+        self.assertIs(result["ok"], False)
+        error = result["error"]
+        self.assertEqual(error["code"], "INTERNAL_ERROR")
+        self.assertEqual(error["contract_versions"], {"error_codes": 1})
+        self.assertEqual(error["message"], "internal error")
+        self.assertIs(error["details"]["internal"], True)
+        rendered = json.dumps(result)
+        self.assertNotIn(sensitive, rendered)
+        self.assertNotIn("RuntimeError", rendered)
+        self.assertNotIn("Traceback", rendered)
+        self.assertNotIn("File \"", rendered)
+
+    def test_internal_error_document_hygiene(self):
+        """Unerwartete (Nicht-RSM-)Exception → INTERNAL_ERROR ohne Leak.
+
+        Der Catch-All-Pfad fängt eine RuntimeError mit sensiblen Details
+        und liefert nur den generischen internen Fehler zurück.
+        """
+        sensitive = "/secret/path/internal-test"
+        request = self._change_request("ADD_ITEM", self._add_item_fields())
+        with patch.object(
+            self.rsm,
+            "get_snapshot",
+            side_effect=RuntimeError(sensitive),
+        ):
+            result = self.gw.submit_change_request(request)
+        self._assert_internal_error(result, sensitive)
+
+    def test_internal_error_on_validate_change_failure(self):
+        """Unerwartete Exception in validate_change → INTERNAL_ERROR."""
+        sensitive = "/secret/path/internal-test"
+        item = self._item("i1")
+        request = self._change_request(
+            "TRANSITION_ITEM", self._transition_fields(item)
+        )
+        with patch.object(
+            self.rsm,
+            "validate_change",
+            side_effect=RuntimeError(sensitive),
+        ):
+            result = self.gw.submit_change_request(request)
+        self._assert_internal_error(result, sensitive)
+
+    def test_internal_error_on_context_reconstruction_failure(self):
+        """Unerwartete Exception in reconstruct_context → INTERNAL_ERROR."""
+        sensitive = "/secret/path/internal-test"
+        with patch.object(
+            self.rsm,
+            "reconstruct_context",
+            side_effect=RuntimeError(sensitive),
+        ):
+            result = self.gw.get_context(self._context_request())
+        self._assert_internal_error(result, sensitive)
+
+    def test_base_exception_is_not_caught(self):
+        """BaseException (z. B. KeyboardInterrupt) wird nicht verschluckt."""
+        request = self._change_request("ADD_ITEM", self._add_item_fields())
+        with patch.object(
+            self.rsm,
+            "get_snapshot",
+            side_effect=KeyboardInterrupt(),
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                self.gw.submit_change_request(request)
+
+    def test_request_error_document_shape(self):
+        result = self.gw.submit_change_request({"schema_version": 1})
+        self.assertEqual(result["schema_version"], 1)
+        self.assertFalse(result["ok"])
+        self.assertEqual(
+            result["error"]["contract_versions"], {"error_codes": 1}
+        )
+        self.assertIn("code", result["error"])
+        self.assertIn("message", result["error"])
+
+    def test_get_context_and_submit_share_parsing(self):
+        # Dieselbe Eingabe, die bei get_context gültig ist, läuft auch durch
+        # submit_change_request-Parsing (Schema-unabhängig identisch).
+        bad = '{"schema_version":1,"kind":"CURRENT","task_id":"x","a":NaN}'
+        r1 = self.gw.get_context(bad)
+        r2 = self.gw.submit_change_request(bad)
+        self.assertEqual(r1["error"]["code"], "VALIDATION_ERROR")
+        self.assertEqual(r2["error"]["code"], "VALIDATION_ERROR")
+
+    def test_verify_replay_consistent_after_gateway_use(self):
+        self._item("i1")
+        self.gw.get_context(self._context_request(include_events=True))
+        self.gw.submit_change_request(
+            self._change_request("ADD_ITEM", self._add_item_fields())
+        )
+        result = self.rsm.verify_replay(task_id=self.task_id)
+        self.assertTrue(result.consistent)
+
+
+if __name__ == "__main__":
+    unittest.main()

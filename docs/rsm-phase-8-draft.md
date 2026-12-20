@@ -68,7 +68,7 @@ Phase 8 macht RSM als deterministische Zustands- und Kontrollinstanz für extern
 
 Eine einzige neue Moduldatei bildet die Phase-8-Integrationsschicht. Sie ist **kein** Core-Bestandteil und **kein** Storage-Adapter.
 
-**Import-Regel (verbindlich):** `rsm/agent.py` darf importieren: `rsm.models`, `rsm.errors`, `rsm.canonical`, `rsm.transitions`, `rsm.policy`, `rsm.simulation`, `rsm.conflicts` (für Typen/Serialisierungsunterstützung), `rsm.core.ReasoningStateManager` (ausschließlich als injizierte Instanz). Es darf **nicht** importieren: `sqlite3`, `rsm.storage`, `rsm.clock` (außer Typ). Es führt **keine** Datenbankoperationen aus und greift nie auf `manager.store` zu — alle Zustandsbeschaffung läuft über die öffentlichen Core-Fassaden.
+**Import-Regel (verbindlich):** `rsm/agent.py` darf importieren: `rsm.models`, `rsm.errors`, `rsm.canonical`, `rsm.transitions`, `rsm.policy`, `rsm.simulation`, `rsm.conflicts` (für Typen/Serialisierungsunterstützung), `rsm.approval` (ausschließlich `validate_approved_proposal` für den optionalen Handoff — read-only, caller-beschaffener Snapshot, kein Storage-Zugriff), `rsm.core.ReasoningStateManager` (ausschließlich als injizierte Instanz). Es darf **nicht** importieren: `sqlite3`, `rsm.storage`, `rsm.clock` (außer Typ). Es führt **keine** Datenbankoperationen aus und greift nie auf `manager.store` zu — alle Zustandsbeschaffung läuft über die öffentlichen Core-Fassaden.
 
 **Klassen (Vorschlag):**
 

@@ -4,7 +4,7 @@ import hashlib
 import json
 import uuid
 from copy import deepcopy
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from . import conflicts
@@ -191,10 +191,7 @@ class ReasoningStateManager:
     def add_item(self, *, idempotency_key: str, task_id: str, item_type: str, content: str, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
         self._require_key(idempotency_key)
         content = self._text(content, "content")
-        try:
-            item_type = ItemType(item_type).value
-        except ValueError as exc:
-            raise ValidationError(f"invalid item_type: {item_type}") from exc
+        item_type = self._item_type(item_type)
         metadata = self._json_object(metadata)
         request = {"task_id": task_id, "item_type": item_type, "content": content, "metadata": metadata}
         with self.store.transaction() as conn:
@@ -216,8 +213,7 @@ class ReasoningStateManager:
         content = self._text(content, "content")
         provenance = self._json_object(provenance)
         metadata = self._json_object(metadata)
-        if locator is not None and type(locator) is not str:
-            raise ValidationError("locator must be a string or None")
+        locator = self._evidence_locator(locator)
         request = {"task_id": task_id, "kind": kind, "content": content, "locator": locator, "provenance": provenance, "metadata": metadata}
         with self.store.transaction() as conn:
             old = self._idempotent(conn, "add_evidence", idempotency_key, request)
@@ -234,9 +230,7 @@ class ReasoningStateManager:
 
     def link_evidence(self, *, idempotency_key: str, item_id: str, evidence_id: str, relation: str, created_by: str | None = None) -> dict[str, Any]:
         self._require_key(idempotency_key)
-        relation = relation.upper() if isinstance(relation, str) else relation
-        if relation not in {"SUPPORTS", "CONTRADICTS", "CONTEXT"}:
-            raise ValidationError(f"invalid relation: {relation}")
+        relation = self._evidence_relation(relation)
         request = {"item_id": item_id, "evidence_id": evidence_id, "relation": relation, "created_by": created_by}
         with self.store.transaction() as conn:
             old = self._idempotent(conn, "link_evidence", idempotency_key, request)
@@ -616,6 +610,284 @@ class ReasoningStateManager:
             self._insert_event(conn, task["task_id"], seq, "ITEM", item_id, "ITEM_TRANSITIONED", reason.strip(), payload, now, row["status"], target_status, row["version"], new_version, refs)
             return self._save(conn, "apply_transition", idempotency_key, request, item)
 
+    # ------------------------------------------------------------------
+    # Phase 8 — read-only Change-Validierung (Rev. 1.5, §3.3/D8-2)
+    #
+    # ``validate_change`` prüft einen Change-Request gegen einen
+    # caller-beschafften, task-scoped ``Snapshot``. Es führt keinen
+    # Storage-Zugriff aus, öffnet keine Transaktion, mutiert nichts,
+    # erzeugt keine Events und reserviert keine Idempotenz. Referenzen,
+    # die nicht im Snapshot der deklarierten Task vorhanden sind, werden
+    # als ``*_NOT_FOUND`` klassifiziert (Rev. 1.5 F1/D8-16); die
+    # ``CrossTaskReferenceError``-Unterscheidung bleibt der
+    # atomaren Core-Schreiboperation vorbehalten.
+    # ------------------------------------------------------------------
+
+    def validate_change(self, *, task_id: str, operation: str, fields: Mapping[str, Any], snapshot: Snapshot) -> dict[str, Any]:
+        """Read-only Validierung eines Change-Requests gegen einen Snapshot.
+
+        Liefert bei Erfolg die validierten/normalisierten Felder als dict.
+        Wirft bei Verstoß dieselben typisierten Fehler wie die
+        corresponding Schreiboperation (mit der dokumentierten
+        task-scoped ``*_NOT_FOUND``-Semantik). Kein Storage-Zugriff,
+        keine Transaktion, keine Mutation, kein Event, keine
+        Idempotenzreservierung.
+        """
+        if not isinstance(snapshot, Snapshot):
+            raise ValidationError("snapshot must be a Snapshot")
+        if not isinstance(snapshot.task, dict):
+            raise ValidationError("snapshot task must be a mapping")
+        if snapshot.task.get("task_id") != task_id:
+            raise TaskNotFound(task_id)
+        if operation == "ADD_ITEM":
+            return self._validate_change_add_item(task_id, fields)
+        if operation == "ADD_EVIDENCE":
+            return self._validate_change_add_evidence(task_id, fields)
+        if operation == "LINK_EVIDENCE":
+            return self._validate_change_link_evidence(task_id, fields, snapshot)
+        if operation == "CREATE_RELATIONSHIP":
+            return self._validate_change_create_relationship(task_id, fields, snapshot)
+        if operation == "CHANGE_RELATIONSHIP":
+            return self._validate_change_change_relationship(task_id, fields, snapshot)
+        if operation == "REVOKE_RELATIONSHIP":
+            return self._validate_change_revoke_relationship(task_id, fields, snapshot)
+        if operation == "TRANSITION_ITEM":
+            return self._validate_change_transition_item(task_id, fields, snapshot)
+        raise ValidationError(f"unsupported change operation: {operation}")
+
+    @staticmethod
+    def _require_change_fields(fields: Any, required: tuple[str, ...], optional: tuple[str, ...] = ()) -> None:
+        if not isinstance(fields, Mapping):
+            raise ValidationError("fields must be a mapping")
+        if any(not isinstance(key, str) for key in fields):
+            raise ValidationError("field names must be strings")
+        missing = [name for name in required if name not in fields]
+        if missing:
+            raise ValidationError(f"missing required fields: {', '.join(missing)}")
+        extra = sorted(set(fields) - set(required) - set(optional))
+        if extra:
+            raise ValidationError(f"unknown fields: {', '.join(extra)}")
+
+    def _validate_change_add_item(self, task_id: str, fields: Mapping[str, Any]) -> dict[str, Any]:
+        self._require_change_fields(fields, ("task_id", "item_type", "content"), ("metadata",))
+        if fields["task_id"] != task_id:
+            raise ValidationError("fields.task_id must equal task_id")
+        content = self._text(fields["content"], "content")
+        item_type = self._item_type(fields["item_type"])
+        metadata = self._json_object(fields.get("metadata"))
+        return {"task_id": task_id, "item_type": item_type, "content": content, "metadata": metadata}
+
+    def _validate_change_add_evidence(self, task_id: str, fields: Mapping[str, Any]) -> dict[str, Any]:
+        self._require_change_fields(
+            fields, ("task_id", "kind", "content"), ("locator", "provenance", "metadata")
+        )
+        if fields["task_id"] != task_id:
+            raise ValidationError("fields.task_id must equal task_id")
+        kind = self._text(fields["kind"], "kind")
+        content = self._text(fields["content"], "content")
+        provenance = self._json_object(fields.get("provenance"))
+        metadata = self._json_object(fields.get("metadata"))
+        locator = self._evidence_locator(fields.get("locator"))
+        return {
+            "task_id": task_id,
+            "kind": kind,
+            "content": content,
+            "locator": locator,
+            "provenance": provenance,
+            "metadata": metadata,
+        }
+
+    def _validate_change_link_evidence(self, task_id: str, fields: Mapping[str, Any], snapshot: Snapshot) -> dict[str, Any]:
+        self._require_change_fields(fields, ("item_id", "evidence_id", "relation"), ("created_by",))
+        # Unhashable Relationen (z. B. Listen) wirft der Core-Satztest als
+        # TypeError; der Validierungspfad bildet sie wie O-5 als
+        # ValidationError ab. Hashbare Werte behalten exakte Core-Semantik.
+        try:
+            relation = self._evidence_relation(fields["relation"])
+        except TypeError as exc:
+            raise ValidationError(f"invalid relation: {fields['relation']}") from exc
+        item = self._snapshot_entity(snapshot.items, "item_id", fields["item_id"], task_id)
+        if item is None:
+            raise ItemNotFound(fields["item_id"])
+        evidence = self._snapshot_entity(snapshot.evidence, "evidence_id", fields["evidence_id"], task_id)
+        if evidence is None:
+            raise EvidenceNotFound(fields["evidence_id"])
+        for link in snapshot.item_evidence:
+            if (link.get("item_id") == fields["item_id"]
+                    and link.get("evidence_id") == fields["evidence_id"]
+                    and link.get("relation") == relation):
+                raise DuplicateRelation("evidence relation already exists")
+        return {
+            "item_id": fields["item_id"],
+            "evidence_id": fields["evidence_id"],
+            "relation": relation,
+            "created_by": fields.get("created_by"),
+        }
+
+    def _validate_change_create_relationship(self, task_id: str, fields: Mapping[str, Any], snapshot: Snapshot) -> dict[str, Any]:
+        self._require_change_fields(
+            fields, ("source_item_id", "target_item_id", "relation_type", "reason", "actor")
+        )
+        reason = self._relationship_text(fields["reason"], "reason", 2000)
+        actor = self._relationship_text(fields["actor"], "actor", 128)
+        relation_type = self._relationship_type(fields["relation_type"])
+        source = self._snapshot_entity(snapshot.items, "item_id", fields["source_item_id"], task_id)
+        if source is None:
+            raise ItemNotFound(fields["source_item_id"])
+        target = self._snapshot_entity(snapshot.items, "item_id", fields["target_item_id"], task_id)
+        if target is None:
+            raise ItemNotFound(fields["target_item_id"])
+        source_id, target_id = self._canonical_endpoints(
+            fields["source_item_id"], fields["target_item_id"], relation_type
+        )
+        if self._snapshot_active_relationship(
+            snapshot, task_id, source_id, target_id, relation_type
+        ) is not None:
+            raise DuplicateRelationship("relationship already exists")
+        return {
+            "source_item_id": source_id,
+            "target_item_id": target_id,
+            "relation_type": relation_type,
+            "reason": reason,
+            "actor": actor,
+        }
+
+    def _validate_change_change_relationship(self, task_id: str, fields: Mapping[str, Any], snapshot: Snapshot) -> dict[str, Any]:
+        self._require_change_fields(
+            fields, ("relationship_id", "expected_version", "relation_type", "reason", "actor")
+        )
+        reason = self._relationship_text(fields["reason"], "reason", 2000)
+        actor = self._relationship_text(fields["actor"], "actor", 128)
+        relation_type = self._relationship_type(fields["relation_type"])
+        relationship = self._snapshot_entity(
+            snapshot.relationships, "relationship_id", fields["relationship_id"], task_id
+        )
+        if relationship is None:
+            raise RelationshipNotFound(fields["relationship_id"])
+        if relationship["status"] != "ACTIVE":
+            raise ValidationError("cannot change a revoked relationship")
+        if relationship["relationship_version"] != fields["expected_version"]:
+            raise VersionConflict(
+                f"expected {fields['expected_version']}, actual {relationship['relationship_version']}"
+            )
+        if self._relationship_class(relationship["relation_type"]) != self._relationship_class(relation_type):
+            raise InvalidRelationshipChange("cannot change relationship direction class")
+        if self._snapshot_active_relationship(
+            snapshot, task_id, relationship["source_item_id"], relationship["target_item_id"],
+            relation_type, exclude_relationship_id=relationship["relationship_id"],
+        ) is not None:
+            raise DuplicateRelationship("relationship already exists")
+        return {
+            "relationship_id": fields["relationship_id"],
+            "expected_version": fields["expected_version"],
+            "relation_type": relation_type,
+            "reason": reason,
+            "actor": actor,
+        }
+
+    def _validate_change_revoke_relationship(self, task_id: str, fields: Mapping[str, Any], snapshot: Snapshot) -> dict[str, Any]:
+        self._require_change_fields(
+            fields, ("relationship_id", "expected_version", "reason", "actor")
+        )
+        reason = self._relationship_text(fields["reason"], "reason", 2000)
+        actor = self._relationship_text(fields["actor"], "actor", 128)
+        relationship = self._snapshot_entity(
+            snapshot.relationships, "relationship_id", fields["relationship_id"], task_id
+        )
+        if relationship is None:
+            raise RelationshipNotFound(fields["relationship_id"])
+        if relationship["relationship_version"] != fields["expected_version"]:
+            raise VersionConflict(
+                f"expected {fields['expected_version']}, actual {relationship['relationship_version']}"
+            )
+        if relationship["status"] != "ACTIVE":
+            raise ValidationError("relationship is already revoked")
+        return {
+            "relationship_id": fields["relationship_id"],
+            "expected_version": fields["expected_version"],
+            "reason": reason,
+            "actor": actor,
+        }
+
+    @staticmethod
+    def _snapshot_active_relationship(
+        snapshot: Snapshot,
+        task_id: str,
+        source_item_id: str,
+        target_item_id: str,
+        relation_type: str,
+        exclude_relationship_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        for relationship in snapshot.relationships:
+            if (
+                relationship.get("task_id") == task_id
+                and relationship.get("status") == "ACTIVE"
+                and relationship.get("source_item_id") == source_item_id
+                and relationship.get("target_item_id") == target_item_id
+                and relationship.get("relation_type") == relation_type
+                and relationship.get("relationship_id") != exclude_relationship_id
+            ):
+                return relationship
+        return None
+
+    def _validate_change_transition_item(self, task_id: str, fields: Mapping[str, Any], snapshot: Snapshot) -> dict[str, Any]:
+        self._require_change_fields(
+            fields, ("item_id", "expected_version", "target_status", "reason"), ("evidence_refs",)
+        )
+        refs = self._change_evidence_refs(fields.get("evidence_refs", ()))
+        item = self._snapshot_entity(snapshot.items, "item_id", fields["item_id"], task_id)
+        if item is None:
+            raise ItemNotFound(fields["item_id"])
+        if item["version"] != fields["expected_version"]:
+            raise VersionConflict(f"expected {fields['expected_version']}, actual {item['version']}")
+        self._validate_transition(item, fields["target_status"], fields["reason"], refs)
+        self._validate_snapshot_evidence_refs(snapshot, task_id, refs)
+        return {
+            "item_id": fields["item_id"],
+            "expected_version": fields["expected_version"],
+            "target_status": fields["target_status"],
+            "reason": fields["reason"],
+            "evidence_refs": refs,
+        }
+
+    @staticmethod
+    def _snapshot_entity(rows: Iterable[dict[str, Any]], key: str, entity_id: Any, task_id: str) -> dict[str, Any] | None:
+        for row in rows:
+            if row.get(key) == entity_id and row.get("task_id") == task_id:
+                return row
+        return None
+
+    @staticmethod
+    def _change_evidence_refs(value: Any) -> tuple[Any, ...]:
+        # O-5 (Phase 8, Klärungsrunde): nicht-iterable Eingaben werden mit
+        # ValidationError abgelehnt — abweichend vom rohen TypeError des
+        # direkten Core-Aufrufs, dokumentiert und nur auf dem neuen
+        # Validierungspfad. Duplikat-/Hashable-Prüfung erfolgt bewusst
+        # erst in ``_validate_snapshot_evidence_refs`` (nach
+        # ``_validate_transition``), um die Fehlerreihenfolge des
+        # Core-Schreibpfads abzubilden.
+        if value is None:
+            raise ValidationError("evidence_refs must be an iterable")
+        try:
+            return tuple(value)
+        except TypeError as exc:
+            raise ValidationError("evidence_refs must be an iterable") from exc
+
+    @staticmethod
+    def _validate_snapshot_evidence_refs(snapshot: Snapshot, task_id: str, refs: tuple[Any, ...]) -> None:
+        try:
+            duplicate = len(set(refs)) != len(refs)
+        except TypeError as exc:
+            raise ValidationError("evidence_refs must contain hashable values") from exc
+        if duplicate:
+            raise ValidationError("duplicate evidence references")
+        evidence_ids = {
+            row["evidence_id"] for row in snapshot.evidence if row.get("task_id") == task_id
+        }
+        for evidence_id in refs:
+            if evidence_id not in evidence_ids:
+                raise EvidenceNotFound(evidence_id)
+
     def get_events(self, *, task_id: str, item_id: str | None = None, after_sequence: int = 0, limit: int | None = None) -> list[dict[str, Any]]:
         with self.store._read_transaction() as conn:
             self._task(conn, task_id)
@@ -964,6 +1236,26 @@ class ReasoningStateManager:
         if ReasoningStateManager._relationship_class(relation_type) == "SYMMETRIC":
             return tuple(sorted((source_item_id, target_item_id)))
         return source_item_id, target_item_id
+
+    @staticmethod
+    def _item_type(value: Any) -> str:
+        try:
+            return ItemType(value).value
+        except ValueError as exc:
+            raise ValidationError(f"invalid item_type: {value}") from exc
+
+    @staticmethod
+    def _evidence_relation(value: Any) -> str:
+        relation = value.upper() if isinstance(value, str) else value
+        if relation not in {"SUPPORTS", "CONTRADICTS", "CONTEXT"}:
+            raise ValidationError(f"invalid relation: {relation}")
+        return relation
+
+    @staticmethod
+    def _evidence_locator(value: Any) -> str | None:
+        if value is not None and type(value) is not str:
+            raise ValidationError("locator must be a string or None")
+        return value
 
     @staticmethod
     def _relationship_items(conn: sqlite3.Connection, source_item_id: str, target_item_id: str) -> tuple[sqlite3.Row, sqlite3.Row]:
