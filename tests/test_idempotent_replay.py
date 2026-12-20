@@ -148,7 +148,8 @@ class IdempotentReplayTests(unittest.TestCase):
         self.assertEqual(record.key, "t-item")
         self.assertEqual(record.request_hash, request_hash(request))
         self.assertEqual(record.response, self.item)
-        self.assertEqual(record.executed_at_sequence, None)  # kein v2-Wrapper (Schritt 3)
+        # v2-Wrapper (Schritt 3): Sequenz der Mutation, kein None.
+        self.assertIsInstance(record.executed_at_sequence, int)
 
     def test_all_eight_operations_replay(self):
         ops = ["create_task", "add_item", "apply_transition", "add_evidence",

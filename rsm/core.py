@@ -91,6 +91,50 @@ def _loads(value: str) -> Any:
         raise IntegrityViolation("invalid stored JSON") from exc
 
 
+# Versionierter Idempotency-Response-Wrapper (Implementierungsschritt 3).
+# ``format`` ist ein reservierter Schlüssel: Entity-Responses der acht
+# Mutationen enthalten ihn nicht (siehe tests/test_idempotency_response_wrapper.py).
+_IDEM_RESPONSE_FORMAT = "rsm-idem-response"
+_IDEM_RESPONSE_VERSION = 2
+
+
+def _parse_stored_response(raw: str) -> tuple[dict[str, Any], int | None]:
+    """Parse ``idempotency_records.response_json`` -> (Entity, Sequenz).
+
+    Interne Kategorien (kein öffentlicher Vertrag):
+    - LEGACY_RESPONSE: Dict ohne ``format``-Marker -> (entity, None)
+    - VERSION_2_RESPONSE: exakter Marker, ``version == 2``, gültige
+      ``executed_at_sequence`` (int, kein bool, >= 0), Dict-``response``
+      -> (entity, seq)
+    - UNSUPPORTED_RESPONSE_VERSION: fremder ``format``-Wert oder
+      numerisch andere ``version`` -> IntegrityViolation
+    - CORRUPT_RESPONSE_RECORD: ungültiges JSON, nicht-Dict, fehlende oder
+      falsch typisierte Felder -> IntegrityViolation
+
+    Beschädigte oder nicht unterstützte Records werden niemals als
+    Legacy-Response oder erfolgreicher Replay interpretiert.
+    """
+    data = _loads(raw)
+    if not isinstance(data, dict):
+        raise IntegrityViolation("corrupt idempotency response record: not an object")
+    if "format" not in data:
+        return data, None
+    if data["format"] != _IDEM_RESPONSE_FORMAT:
+        raise IntegrityViolation("unsupported idempotency response format")
+    version = data.get("version")
+    if not isinstance(version, int) or isinstance(version, bool):
+        raise IntegrityViolation("corrupt idempotency response record: invalid version")
+    if version != _IDEM_RESPONSE_VERSION:
+        raise IntegrityViolation(f"unsupported idempotency response version: {version}")
+    seq = data.get("executed_at_sequence")
+    if isinstance(seq, bool) or not isinstance(seq, int) or seq < 0:
+        raise IntegrityViolation("corrupt idempotency response record: invalid executed_at_sequence")
+    response = data.get("response")
+    if not isinstance(response, dict):
+        raise IntegrityViolation("corrupt idempotency response record: invalid response")
+    return response, seq
+
+
 def _new_id() -> str:
     return str(uuid.uuid4())
 
@@ -230,7 +274,7 @@ class ReasoningStateManager:
             task = {"task_id": task_id, "title": title, "status": "ACTIVE", "created_at": now, "updated_at": now, "last_event_seq": 1}
             conn.execute("INSERT INTO tasks VALUES (?, ?, ?, ?, ?, ?)", tuple(task.values()))
             self._insert_event(conn, task_id, 1, "TASK", task_id, "TASK_CREATED", "task created", {"schema_version": 1, "task": task}, now)
-            return self._save(conn, "create_task", idempotency_key, request, task)
+            return self._save(conn, "create_task", idempotency_key, request, task, 1)
 
     def add_item(self, *, idempotency_key: str, task_id: str, item_type: str, content: str, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
         self._require_key(idempotency_key)
@@ -249,7 +293,7 @@ class ReasoningStateManager:
             item = {"item_id": item_id, "task_id": task_id, "item_type": item_type, "status": "ACTIVE", "content": content, "content_revision": 1, "metadata": metadata, "created_at": now, "updated_at": now, "version": 1}
             conn.execute("INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (item_id, task_id, item_type, "ACTIVE", content, 1, _json(metadata), now, now, 1))
             self._insert_event(conn, task_id, seq, "ITEM", item_id, "ITEM_CREATED", "item created", {"schema_version": 1, "item": item, "task": task_projection}, now)
-            return self._save(conn, "add_item", idempotency_key, request, item)
+            return self._save(conn, "add_item", idempotency_key, request, item, seq)
 
     def add_evidence(self, *, idempotency_key: str, task_id: str, kind: str, content: str, locator: str | None = None, provenance: dict[str, Any] | None = None, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
         self._require_key(idempotency_key)
@@ -270,7 +314,7 @@ class ReasoningStateManager:
             seq, task_projection = self._advance_task(conn, task, now)
             conn.execute("INSERT INTO evidence VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (evidence_id, task_id, kind, locator, content, evidence["content_hash"], _json(provenance), _json(metadata), now))
             self._insert_event(conn, task_id, seq, "EVIDENCE", evidence_id, "EVIDENCE_CREATED", "evidence created", {"schema_version": 1, "evidence": evidence, "task": task_projection}, now)
-            return self._save(conn, "add_evidence", idempotency_key, request, evidence)
+            return self._save(conn, "add_evidence", idempotency_key, request, evidence, seq)
 
     def link_evidence(self, *, idempotency_key: str, item_id: str, evidence_id: str, relation: str, created_by: str | None = None) -> dict[str, Any]:
         self._require_key(idempotency_key)
@@ -299,7 +343,7 @@ class ReasoningStateManager:
                 raise DuplicateRelation("evidence relation already exists") from exc
             link = {"item_id": item_id, "item_task_id": item["task_id"], "evidence_id": evidence_id, "evidence_task_id": evidence["task_id"], "relation": relation, "created_at": now, "created_by": created_by}
             self._insert_event(conn, task["task_id"], seq, "ITEM_EVIDENCE", item_id, "ITEM_EVIDENCE_LINKED", "evidence linked", {"schema_version": 1, "item_evidence": link, "task": task_projection}, now)
-            return self._save(conn, "link_evidence", idempotency_key, request, link)
+            return self._save(conn, "link_evidence", idempotency_key, request, link, seq)
 
     def create_relationship(self, *, idempotency_key: str, source_item_id: str, target_item_id: str, relation_type: str, reason: str, actor: str) -> dict[str, Any]:
         self._require_key(idempotency_key)
@@ -325,7 +369,7 @@ class ReasoningStateManager:
             relationship = {"relationship_id": relationship_id, "task_id": task["task_id"], "source_item_id": source_id, "source_item_task_id": task["task_id"], "target_item_id": target_id, "target_item_task_id": task["task_id"], "relation_type": relation_type, "status": "ACTIVE", "relationship_version": 1, "created_at": now, "updated_at": now, "created_by": actor, "revoked_at": None, "revoked_reason": None}
             conn.execute("INSERT INTO relationships VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", tuple(relationship.values()))
             self._insert_event(conn, task["task_id"], seq, "RELATIONSHIP", relationship_id, "RELATIONSHIP_CREATED", reason, {"schema_version": 1, "relationship": relationship, "task": task_projection}, now, new_status="ACTIVE", new_version=1, actor=actor)
-            return self._save(conn, "create_relationship", idempotency_key, request, relationship)
+            return self._save(conn, "create_relationship", idempotency_key, request, relationship, seq)
 
     def get_relationship(self, relationship_id: str) -> dict[str, Any]:
         with self.store._read_transaction() as conn:
@@ -380,7 +424,7 @@ class ReasoningStateManager:
                 raise VersionConflict("relationship version changed during update")
             relationship = self._relationship(conn.execute("SELECT * FROM relationships WHERE relationship_id = ?", (relationship_id,)).fetchone())
             self._insert_event(conn, task["task_id"], seq, "RELATIONSHIP", relationship_id, "RELATIONSHIP_CHANGED", reason, {"schema_version": 1, "relationship": relationship, "task": task_projection}, now, previous_status="ACTIVE", new_status="ACTIVE", previous_version=expected_version, new_version=expected_version + 1, actor=actor)
-            return self._save(conn, "change_relationship", idempotency_key, request, relationship)
+            return self._save(conn, "change_relationship", idempotency_key, request, relationship, seq)
 
     def revoke_relationship(self, *, idempotency_key: str, relationship_id: str, expected_version: int, reason: str, actor: str) -> dict[str, Any]:
         self._require_key(idempotency_key)
@@ -406,7 +450,7 @@ class ReasoningStateManager:
                 raise VersionConflict("relationship version changed during revoke")
             relationship = self._relationship(conn.execute("SELECT * FROM relationships WHERE relationship_id = ?", (relationship_id,)).fetchone())
             self._insert_event(conn, task["task_id"], seq, "RELATIONSHIP", relationship_id, "RELATIONSHIP_REVOKED", reason, {"schema_version": 1, "relationship": relationship, "task": task_projection}, now, previous_status="ACTIVE", new_status="REVOKED", previous_version=expected_version, new_version=expected_version + 1, actor=actor)
-            return self._save(conn, "revoke_relationship", idempotency_key, request, relationship)
+            return self._save(conn, "revoke_relationship", idempotency_key, request, relationship, seq)
 
     def get_potential_impact_candidates(self, *, item_id: str, relation_types: Iterable[str] | None = None) -> list[dict[str, Any]]:
         with self.store._read_transaction() as conn:
@@ -652,7 +696,7 @@ class ReasoningStateManager:
             item = self._item(conn.execute("SELECT * FROM items WHERE item_id = ?", (item_id,)).fetchone())
             payload = {"schema_version": 1, "item": item, "previous_status": row["status"], "previous_version": row["version"], "reason": reason.strip(), "evidence_refs": list(refs), "task": task_projection}
             self._insert_event(conn, task["task_id"], seq, "ITEM", item_id, "ITEM_TRANSITIONED", reason.strip(), payload, now, row["status"], target_status, row["version"], new_version, refs)
-            return self._save(conn, "apply_transition", idempotency_key, request, item)
+            return self._save(conn, "apply_transition", idempotency_key, request, item, seq)
 
     def idempotent_replay(self, *, operation: str, idempotency_key: str, request: Mapping[str, Any]) -> ReplayRecord | None:
         """Read-only Idempotenz-Probe (Implementierungsschritt 2).
@@ -1466,14 +1510,16 @@ class ReasoningStateManager:
         hash_value = _request_hash(request)
         if row["request_hash"] != hash_value:
             raise IdempotencyConflict(f"key already used for a different {operation} request")
-        return ReplayRecord(operation=operation, key=key, request_hash=hash_value, response=_loads(row["response_json"]))
+        response, executed_at_sequence = _parse_stored_response(row["response_json"])
+        return ReplayRecord(operation=operation, key=key, request_hash=hash_value, response=response, executed_at_sequence=executed_at_sequence)
 
     def _idempotent(self, conn: sqlite3.Connection, operation: str, key: str, request: Any) -> dict[str, Any] | None:
         record = self._idempotent_record(conn, operation, key, request)
         return None if record is None else record.response
 
-    def _save(self, conn: sqlite3.Connection, operation: str, key: str, request: Any, response: dict[str, Any]) -> dict[str, Any]:
-        conn.execute("INSERT INTO idempotency_records VALUES (?, ?, ?, ?, ?)", (operation, key, _request_hash(request), _json(response), iso_now(self.clock)))
+    def _save(self, conn: sqlite3.Connection, operation: str, key: str, request: Any, response: dict[str, Any], executed_at_sequence: int) -> dict[str, Any]:
+        stored = {"format": _IDEM_RESPONSE_FORMAT, "version": _IDEM_RESPONSE_VERSION, "executed_at_sequence": executed_at_sequence, "response": response}
+        conn.execute("INSERT INTO idempotency_records VALUES (?, ?, ?, ?, ?)", (operation, key, _request_hash(request), _json(stored), iso_now(self.clock)))
         return response
 
     def _advance_task(self, conn: sqlite3.Connection, task: sqlite3.Row, now: str) -> tuple[int, dict[str, Any]]:
