@@ -74,6 +74,11 @@ class MCPServerTests(unittest.TestCase):
         doc.update(overrides)
         return doc
 
+    def _verify_doc(self, **overrides) -> dict:
+        doc = {"schema_version": 1, "task_id": self.task_id}
+        doc.update(overrides)
+        return doc
+
     def _change_request(self, operation: str, fields: dict, **overrides) -> dict:
         doc = {
             "schema_version": 1,
@@ -119,7 +124,7 @@ class MCPServerTests(unittest.TestCase):
 
     # -- tests -----------------------------------------------------------
 
-    def test_tool_inventory_exactly_four(self):
+    def test_tool_inventory_exactly_five(self):
         tools = asyncio.run(self.server.list_tools())
         self.assertEqual(
             sorted(t.name for t in tools),
@@ -128,6 +133,7 @@ class MCPServerTests(unittest.TestCase):
                 "rsm_execute_change_request",
                 "rsm_get_context",
                 "rsm_submit_change_request",
+                "rsm_verify_replay",
             ],
         )
         for tool in tools:
@@ -155,6 +161,7 @@ class MCPServerTests(unittest.TestCase):
             {
                 "rsm_create_task",
                 "rsm_get_context",
+                "rsm_verify_replay",
                 "rsm_submit_change_request",
                 "rsm_execute_change_request",
             },
@@ -196,6 +203,19 @@ class MCPServerTests(unittest.TestCase):
         self.assertIn("based_on", ctx)
         self.assertIn("stale_context", ctx)
         self.assertIn("watermark", ctx)
+
+        vr = " ".join(tools["rsm_verify_replay"].description.lower().split())
+        self.assertIn("read-only", vr)
+        self.assertIn("replay", vr)
+        self.assertIn("event log", vr)
+        self.assertIn("consistent", vr)
+        self.assertIn("integrity_violation", vr)
+        # Kein Wahrheits-/Entscheidungsnachweis.
+        self.assertIn("does not establish", vr)
+        self.assertIn("recorded content is true", vr)
+        # Watermark-Abgrenzung.
+        self.assertIn("evaluated_at_sequence", vr)
+        self.assertIn("not a", vr)  # "not a database-wide sequence"
 
         sub = tools["rsm_submit_change_request"].description.lower()
         self.assertIn("valid=true", sub)
@@ -302,6 +322,7 @@ class MCPServerTests(unittest.TestCase):
         for tool_name, method in (
             ("rsm_create_task", "create_task"),
             ("rsm_get_context", "get_context"),
+            ("rsm_verify_replay", "verify_replay"),
             ("rsm_submit_change_request", "submit_change_request"),
             ("rsm_execute_change_request", "execute_change_request"),
         ):
@@ -378,6 +399,13 @@ class MCPServerTests(unittest.TestCase):
             "rsm_execute_change_request",
             {"request": json.dumps(self._change_request("ADD_ITEM", {}))},
         )
+        self._call(
+            "rsm_verify_replay",
+            {"request": json.dumps(self._verify_doc())},
+        )
+        self._call(
+            "rsm_verify_replay", {"request": "{broken"}
+        )
 
         self.assertEqual(self._persistent_state(), before)
         replay_after = self.rsm.verify_replay(task_id=self.task_id)
@@ -395,6 +423,7 @@ class MCPServerTests(unittest.TestCase):
         tool_names = {
             "rsm_create_task",
             "rsm_get_context",
+            "rsm_verify_replay",
             "rsm_submit_change_request",
             "rsm_execute_change_request",
         }
@@ -423,6 +452,7 @@ class MCPServerTests(unittest.TestCase):
             expected = {
                 "rsm_create_task": "create_task",
                 "rsm_get_context": "get_context",
+                "rsm_verify_replay": "verify_replay",
                 "rsm_submit_change_request": "submit_change_request",
                 "rsm_execute_change_request": "execute_change_request",
             }[node.name]
@@ -625,6 +655,105 @@ class MCPServerTests(unittest.TestCase):
         events = self.rsm.get_events(task_id=self.task_id)
         self.assertEqual(events[-1]["event_seq"], moved["executed_at_sequence"])
 
+    # -- rsm_verify_replay (Phase 10) --------------------------------------
+
+    def test_verify_replay_schema_has_single_request_argument(self):
+        tools = asyncio.run(self.server.list_tools())
+        tool = next(t for t in tools if t.name == "rsm_verify_replay")
+        schema = tool.inputSchema
+        self.assertEqual(schema["type"], "object")
+        self.assertEqual(schema.get("required"), ["request"])
+        self.assertEqual(set(schema["properties"]), {"request"})
+        self.assertEqual(schema["properties"]["request"]["type"], "string")
+
+    def test_verify_replay_success_response(self):
+        self.rsm.add_item(
+            idempotency_key="vr-item", task_id=self.task_id,
+            item_type="FACT", content="vr",
+        )
+        events = self.rsm.get_events(task_id=self.task_id)
+        watermark = self.rsm.get_snapshot(self.task_id).task[
+            "last_event_seq"
+        ]
+        result = self._call(
+            "rsm_verify_replay",
+            {"request": json.dumps(self._verify_doc())},
+        )
+        self.assertEqual(result["schema_version"], 1)
+        self.assertEqual(result["kind"], "REPLAY_VERIFICATION")
+        self.assertEqual(result["task_id"], self.task_id)
+        self.assertIs(result["consistent"], True)
+        self.assertEqual(result["event_count"], len(events))
+        self.assertEqual(result["evaluated_at_sequence"], watermark)
+        self.assertEqual(
+            result["scope"], "events_1_to_evaluated_at_sequence"
+        )
+        self.assertEqual(
+            result["contract_versions"], {"replay_verification": 1}
+        )
+        self.assertTrue(result["limitations"])
+        self.assertNotIn("ok", result)
+        self.assertNotIn("error", result)
+
+    def test_verify_replay_missing_task_error(self):
+        result = self._call(
+            "rsm_verify_replay",
+            {
+                "request": json.dumps(
+                    self._verify_doc(task_id="no-such-task")
+                )
+            },
+        )
+        self.assertEqual(result["ok"], False)
+        self.assertEqual(result["error"]["code"], "TASK_NOT_FOUND")
+
+    def test_verify_replay_integrity_violation_error(self):
+        item = self.rsm.add_item(
+            idempotency_key="vr-tamper", task_id=self.task_id,
+            item_type="FACT", content="orig",
+        )
+        self.store.connection.execute(
+            "UPDATE items SET content = 'tampered' WHERE item_id = ?",
+            (item["item_id"],),
+        )
+        before = self._persistent_state()
+        result = self._call(
+            "rsm_verify_replay",
+            {"request": json.dumps(self._verify_doc())},
+        )
+        self.assertEqual(result["ok"], False)
+        self.assertEqual(
+            result["error"]["code"], "INTEGRITY_VIOLATION"
+        )
+        # Der Fehlerpfad mutiert ebenfalls nichts.
+        self.assertEqual(self._persistent_state(), before)
+
+    def test_verify_replay_result_identical_to_gateway(self):
+        doc = self._verify_doc()
+        direct = self.gw.verify_replay(doc)
+        via_mcp = self._call(
+            "rsm_verify_replay", {"request": json.dumps(doc)}
+        )
+        self.assertEqual(via_mcp, direct)
+
+    def test_verify_replay_passes_request_verbatim(self):
+        raw = json.dumps(self._verify_doc())
+        captured = {}
+        real = AgentGateway.verify_replay
+
+        def spy(gateway_self, request):
+            out = real(gateway_self, request)
+            captured["request"] = request
+            captured["response"] = out
+            return out
+
+        with patch.object(AgentGateway, "verify_replay", spy):
+            result = self._call(
+                "rsm_verify_replay", {"request": raw}
+            )
+        self.assertEqual(captured["request"], raw)
+        self.assertEqual(result, captured["response"])
+
     # -- rsm_create_task ---------------------------------------------------
 
     def _create_doc(self, key: str | None = None, **overrides) -> dict:
@@ -746,6 +875,7 @@ class MCPServerTests(unittest.TestCase):
         names = [
             "rsm_create_task",
             "rsm_get_context",
+            "rsm_verify_replay",
             "rsm_submit_change_request",
             "rsm_execute_change_request",
         ]
@@ -818,6 +948,17 @@ class MCPStdioIntegrationTests(unittest.TestCase):
                     )
                     results["bad_args"] = await session_.call_tool(
                         "rsm_execute_change_request", {"request": 123}
+                    )
+                    results["verify"] = await session_.call_tool(
+                        "rsm_verify_replay",
+                        {
+                            "request": json.dumps(
+                                {
+                                    "schema_version": 1,
+                                    "task_id": task_id,
+                                }
+                            )
+                        },
                     )
                     results["submit"] = await session_.call_tool(
                         "rsm_submit_change_request",
@@ -899,6 +1040,7 @@ class MCPStdioIntegrationTests(unittest.TestCase):
                     "rsm_execute_change_request",
                     "rsm_get_context",
                     "rsm_submit_change_request",
+                    "rsm_verify_replay",
                 ],
             )
 
@@ -961,6 +1103,7 @@ class MCPStdioIntegrationTests(unittest.TestCase):
                     "rsm_execute_change_request",
                     "rsm_get_context",
                     "rsm_submit_change_request",
+                    "rsm_verify_replay",
                 ],
             )
             ctx = results["context"]
@@ -988,6 +1131,18 @@ class MCPStdioIntegrationTests(unittest.TestCase):
             self.assertIsNone(env["error"])
             self.assertEqual(env["operation"], "ADD_ITEM")
             self.assertEqual(env["idempotency_key"], "stdio-exec-key")
+
+            # rsm_verify_replay über stdio: erfolgreich, gleicher Snapshot.
+            ver = results["verify"]
+            self.assertFalse(ver.isError)
+            ver_doc = json.loads(ver.content[0].text)
+            self.assertEqual(ver_doc["kind"], "REPLAY_VERIFICATION")
+            self.assertIs(ver_doc["consistent"], True)
+            self.assertEqual(ver_doc["task_id"], task_id)
+            self.assertEqual(
+                ver_doc["evaluated_at_sequence"],
+                env["executed_at_sequence"],
+            )
 
             # Unabhängige Persistenzprüfung (neue Verbindung, gleicher File).
             store2 = SQLiteStore(str(db_path))

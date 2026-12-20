@@ -2817,5 +2817,319 @@ class ContextFinalizeTests(AgentGatewayBase):
                 )
 
 
+# ===========================================================================
+# Phase 10 — rsm_verify_replay (Gateway)
+# ===========================================================================
+
+
+class VerifyReplayGatewayTests(AgentGatewayBase):
+    """Gateway-Pfad für den read-only Replay-Verification-Request
+    (docs/rsm-phase-10-verify-replay-spec.md)."""
+
+    def _verify_request(self, **overrides) -> dict:
+        doc = {"schema_version": 1, "task_id": self.task_id}
+        doc.update(overrides)
+        return doc
+
+    def _state_dump(self) -> dict:
+        """Vollständiger persistenter Zustand aller Tabellen."""
+        dump = {}
+        for table in (
+            "tasks", "items", "evidence", "item_evidence",
+            "relationships", "events", "idempotency_records",
+        ):
+            rows = self.store.connection.execute(
+                f"SELECT * FROM {table} ORDER BY 1, 2"
+            ).fetchall()
+            dump[table] = [tuple(row) for row in rows]
+        return dump
+
+    def _populated_task(self) -> None:
+        item = self._item("i1")
+        evidence = self._evidence("e1")
+        self.rsm.link_evidence(
+            idempotency_key="l1", item_id=item["item_id"],
+            evidence_id=evidence["evidence_id"], relation="SUPPORTS",
+        )
+        other = self._item("i2")
+        self.rsm.create_relationship(
+            idempotency_key="r1",
+            source_item_id=item["item_id"],
+            target_item_id=other["item_id"],
+            relation_type="DEPENDS_ON", reason="dep", actor="agent-1",
+        )
+
+    # -- Erfolgspfade -----------------------------------------------------
+
+    def test_empty_task_verifies(self):
+        result = self.gw.verify_replay(self._verify_request())
+        self.assertEqual(result["schema_version"], 1)
+        self.assertEqual(result["kind"], "REPLAY_VERIFICATION")
+        self.assertEqual(result["task_id"], self.task_id)
+        self.assertIs(result["consistent"], True)
+        self.assertEqual(result["event_count"], 1)
+        self.assertEqual(result["evaluated_at_sequence"], 1)
+        self.assertEqual(
+            result["scope"], "events_1_to_evaluated_at_sequence"
+        )
+        self.assertEqual(
+            result["contract_versions"], {"replay_verification": 1}
+        )
+        self.assertTrue(result["limitations"])
+        self.assertNotIn("ok", result)
+
+    def test_populated_task_verifies_with_correct_counts(self):
+        self._populated_task()
+        events = self.rsm.get_events(task_id=self.task_id)
+        watermark = self.rsm.get_snapshot(self.task_id).task[
+            "last_event_seq"
+        ]
+        result = self.gw.verify_replay(self._verify_request())
+        self.assertIs(result["consistent"], True)
+        self.assertEqual(result["event_count"], len(events))
+        self.assertEqual(result["evaluated_at_sequence"], watermark)
+        self.assertEqual(result["evaluated_at_sequence"], len(events))
+
+    def test_mapping_and_bytes_input_accepted(self):
+        for payload in (
+            self._verify_request(),
+            json.dumps(self._verify_request()).encode("utf-8"),
+        ):
+            with self.subTest(kind=type(payload).__name__):
+                result = self.gw.verify_replay(payload)
+                self.assertIs(result["consistent"], True)
+
+    def test_deterministic_response(self):
+        self._item("i1")
+        first = self.gw.verify_replay(self._verify_request())
+        second = self.gw.verify_replay(self._verify_request())
+        self.assertEqual(first, second)
+
+    def test_watermark_advances_after_mutation(self):
+        first = self.gw.verify_replay(self._verify_request())
+        self._item("i1")
+        second = self.gw.verify_replay(self._verify_request())
+        self.assertEqual(
+            second["evaluated_at_sequence"],
+            first["evaluated_at_sequence"] + 1,
+        )
+        self.assertEqual(
+            second["event_count"], first["event_count"] + 1
+        )
+
+    # -- Read-only ---------------------------------------------------------
+
+    def test_verification_mutates_nothing(self):
+        self._populated_task()
+        before = self._state_dump()
+        result = self.gw.verify_replay(self._verify_request())
+        self.assertIs(result["consistent"], True)
+        self.assertEqual(self._state_dump(), before)
+
+    # -- Fehlerpfade --------------------------------------------------------
+
+    def test_missing_task_rejected(self):
+        result = self.gw.verify_replay(
+            self._verify_request(task_id="nonexistent-task")
+        )
+        self.assertEqual(result["ok"], False)
+        self.assertEqual(result["error"]["code"], "TASK_NOT_FOUND")
+
+    def test_invalid_json_rejected(self):
+        result = self.gw.verify_replay("{not json")
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+
+    def test_duplicate_keys_rejected(self):
+        text = (
+            '{"schema_version":1,"task_id":"a","task_id":"b"}'
+        )
+        json.loads(text)  # valide Syntax, Duplikat nur semantisch
+        for payload in (text, text.encode("utf-8")):
+            with self.subTest(kind=type(payload).__name__):
+                result = self.gw.verify_replay(payload)
+                self.assertEqual(result["ok"], False)
+                self.assertEqual(
+                    result["error"]["code"], "VALIDATION_ERROR"
+                )
+                self.assertIn("duplicate", result["error"]["message"])
+
+    def test_nan_and_infinity_rejected(self):
+        for literal in ("NaN", "Infinity", "-Infinity"):
+            text = (
+                '{"schema_version":1,"task_id":"x","probe":'
+                + literal + "}"
+            )
+            result = self.gw.verify_replay(text)
+            self.assertEqual(
+                result["error"]["code"], "VALIDATION_ERROR", literal
+            )
+
+    def test_non_object_root_rejected(self):
+        for text in ("[1,2]", '"text"', "42", "null", "true"):
+            result = self.gw.verify_replay(text)
+            self.assertEqual(result["ok"], False, text)
+            self.assertEqual(
+                result["error"]["code"], "VALIDATION_ERROR", text
+            )
+
+    def test_unknown_field_rejected(self):
+        result = self.gw.verify_replay(
+            self._verify_request(extra=1)
+        )
+        self.assertEqual(result["error"]["code"], "UNKNOWN_FIELD")
+
+    def test_unsupported_schema_version_rejected(self):
+        for version in (0, 2, -1):
+            result = self.gw.verify_replay(
+                self._verify_request(schema_version=version)
+            )
+            self.assertEqual(
+                result["error"]["code"], "UNSUPPORTED_SCHEMA_VERSION",
+                repr(version),
+            )
+        for version in ("1", 1.0, True, None):
+            result = self.gw.verify_replay(
+                self._verify_request(schema_version=version)
+            )
+            self.assertEqual(
+                result["error"]["code"], "VALIDATION_ERROR",
+                repr(version),
+            )
+
+    def test_missing_task_id_rejected(self):
+        doc = {"schema_version": 1}
+        result = self.gw.verify_replay(doc)
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+
+    def test_invalid_task_id_rejected(self):
+        for bad in ("", 123, None, ["x"], {"id": "x"}):
+            result = self.gw.verify_replay(
+                self._verify_request(task_id=bad)
+            )
+            self.assertEqual(result["ok"], False, repr(bad))
+            self.assertEqual(
+                result["error"]["code"], "VALIDATION_ERROR", repr(bad)
+            )
+
+    def test_whitespace_task_id_is_task_not_found(self):
+        # ``_require_id`` verlangt nur non-empty str; Whitespace passiert
+        # die Validierung und schlägt erst im Core als TASK_NOT_FOUND fehl.
+        result = self.gw.verify_replay(
+            self._verify_request(task_id="   ")
+        )
+        self.assertEqual(result["error"]["code"], "TASK_NOT_FOUND")
+
+    def test_oversized_request_rejected(self):
+        gw = AgentGateway(
+            self.rsm, limits=ContextLimits(max_request_bytes=64)
+        )
+        result = gw.verify_replay(json.dumps(self._verify_request()))
+        self.assertEqual(result["error"]["code"], "REQUEST_TOO_LARGE")
+
+    # -- Integrität ----------------------------------------------------------
+
+    def test_projection_tampering_yields_integrity_violation(self):
+        item = self._item("i1")
+        self.store.connection.execute(
+            "UPDATE items SET content = 'tampered' WHERE item_id = ?",
+            (item["item_id"],),
+        )
+        result = self.gw.verify_replay(self._verify_request())
+        self.assertEqual(result["ok"], False)
+        self.assertEqual(
+            result["error"]["code"], "INTEGRITY_VIOLATION"
+        )
+        self.assertIn(
+            "projection differs from replay", result["error"]["message"]
+        )
+
+    def test_event_payload_tampering_yields_integrity_violation(self):
+        self._item("i1")
+        event = self.store.connection.execute(
+            "SELECT event_id, payload_json FROM events "
+            "WHERE task_id = ? ORDER BY event_seq DESC LIMIT 1",
+            (self.task_id,),
+        ).fetchone()
+        self.store.connection.execute(
+            "DROP TRIGGER events_no_update"
+        )
+        try:
+            payload = json.loads(event["payload_json"])
+            payload["item"]["content"] = "forged"
+            self.store.connection.execute(
+                "UPDATE events SET payload_json = ? WHERE event_id = ?",
+                (json.dumps(payload), event["event_id"]),
+            )
+        finally:
+            self.store.connection.execute(
+                "CREATE TRIGGER events_no_update BEFORE UPDATE ON events "
+                "BEGIN SELECT RAISE(ABORT, 'events are append-only'); END"
+            )
+        result = self.gw.verify_replay(self._verify_request())
+        self.assertEqual(result["ok"], False)
+        self.assertEqual(
+            result["error"]["code"], "INTEGRITY_VIOLATION"
+        )
+
+    def test_event_sequence_gap_yields_integrity_violation(self):
+        self._item("i1")
+        event = self.store.connection.execute(
+            "SELECT event_id FROM events WHERE task_id = ? "
+            "ORDER BY event_seq DESC LIMIT 1",
+            (self.task_id,),
+        ).fetchone()
+        self.store.connection.execute("DROP TRIGGER events_no_update")
+        try:
+            self.store.connection.execute(
+                "UPDATE events SET event_seq = event_seq + 10 "
+                "WHERE event_id = ?",
+                (event["event_id"],),
+            )
+        finally:
+            self.store.connection.execute(
+                "CREATE TRIGGER events_no_update BEFORE UPDATE ON events "
+                "BEGIN SELECT RAISE(ABORT, 'events are append-only'); END"
+            )
+        result = self.gw.verify_replay(self._verify_request())
+        self.assertEqual(result["ok"], False)
+        self.assertEqual(
+            result["error"]["code"], "INTEGRITY_VIOLATION"
+        )
+
+    # -- Fehler-Mapping ------------------------------------------------------
+
+    def test_storage_busy_mapped(self):
+        from rsm.errors import StorageBusy
+
+        with patch.object(
+            self.rsm, "verify_replay",
+            side_effect=StorageBusy("locked"),
+        ):
+            result = self.gw.verify_replay(self._verify_request())
+        self.assertEqual(result["error"]["code"], "STORAGE_BUSY")
+
+    def test_storage_error_mapped(self):
+        from rsm.errors import StorageError
+
+        with patch.object(
+            self.rsm, "verify_replay",
+            side_effect=StorageError("disk"),
+        ):
+            result = self.gw.verify_replay(self._verify_request())
+        self.assertEqual(result["error"]["code"], "STORAGE_ERROR")
+
+    def test_unexpected_error_is_internal(self):
+        sensitive = "/secret/path/verify-test"
+        with patch.object(
+            self.rsm, "verify_replay",
+            side_effect=RuntimeError(sensitive),
+        ):
+            result = self.gw.verify_replay(self._verify_request())
+        self.assertEqual(result["ok"], False)
+        self.assertEqual(result["error"]["code"], "INTERNAL_ERROR")
+        self.assertIs(result["error"]["details"]["internal"], True)
+        self.assertNotIn(sensitive, json.dumps(result))
+
+
 if __name__ == "__main__":
     unittest.main()

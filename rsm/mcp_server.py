@@ -4,7 +4,9 @@ Reine Transport- und Übersetzungsschicht: leitet MCP-Argumente unverändert an
 genau eine AgentGateway-Methode weiter und reicht das Ergebnis serialisiert
 zurück. `rsm_create_task` ist die einzige Gateway-Operation ohne
 ChangeRequest-Vertrag; alle anderen Tools bilden den bestehenden
-Context-/ChangeRequest-Pfad ab. Keine Fachlogik, keine Storage-Zugriffe, keine Zustandsänderungen.
+Context-/ChangeRequest-Pfad oder read-only Diagnoseoperationen ab
+(`rsm_verify_replay`, Phase 10). Keine Fachlogik, keine Storage-Zugriffe,
+keine Zustandsänderungen.
 
 Sicherheitsgrenze: stdio ist der einzige implementierte Transport. Er
 reduziert die Netzwerkangriffsfläche, ersetzt aber weder Authentifizierung
@@ -38,7 +40,7 @@ def build_server(
     *,
     limits: "ContextLimits | None" = None,
 ) -> Any:
-    """Erzeugt den MCP-Server mit genau vier RSM-Tools.
+    """Erzeugt den MCP-Server mit genau fünf RSM-Tools.
 
     Args:
         manager: ReasoningStateManager für den AgentGateway.
@@ -68,7 +70,7 @@ def build_server(
         name="rsm-request-contract",
         title="RSM MCP Request Contract",
         description=(
-            "Complete request and response contract for the four RSM MCP "
+            "Complete request and response contract for the five RSM MCP "
             "tools, including request schemas, JSON examples, idempotency, "
             "submit/execute semantics, and error codes."
         ),
@@ -143,6 +145,46 @@ def build_server(
         not constitute approval or authorization.
         """
         return gateway.get_context(request)
+
+    @server.tool()
+    def rsm_verify_replay(request: str) -> dict:
+        """Verifies that a task's event log and projection are consistent.
+
+        `request` is a JSON-serialized VerifyReplayRequest document — a
+        single JSON object with `schema_version` (must be 1) and `task_id`.
+        Duplicate keys, NaN/Infinity, and non-object roots are rejected.
+
+        The gateway delegates to the deterministic core replay
+        verification: the stored projection is compared against a state
+        reconstructed from the task's complete event log inside one
+        consistent read snapshot. On success the response reports
+        `kind: "REPLAY_VERIFICATION"`, `consistent: true`, `event_count`,
+        and `evaluated_at_sequence` — the task event watermark covered by
+        the verification at read time. `evaluated_at_sequence` is not a
+        database-wide sequence and does not guarantee the task remains at
+        that watermark afterwards; events committed after the read
+        transaction began are not covered.
+
+        Consistency is limited to the checks actually implemented by the
+        core replay (event contiguity, payload contracts, aggregate
+        lifecycles, projection equality). A successful verification does
+        NOT establish that recorded content is true, that original
+        decisions were correct, or that evidence is externally valid. It
+        detects internal inconsistency only; it is not an approval, not a
+        transition prerequisite, and not an execution.
+
+        Read-only: a successful call never mutates tasks, items, evidence,
+        relationships, events or idempotency records, and writes no events.
+        Detected inconsistencies are reported as structured
+        `INTEGRITY_VIOLATION` error documents, never as a successful
+        `consistent: false` result.
+
+        The complete request and response contract is available as the
+        read-only MCP resource `rsm://docs/request-contract/v1`. Read it
+        before constructing unfamiliar requests. Reading the resource does
+        not constitute approval or authorization.
+        """
+        return gateway.verify_replay(request)
 
     @server.tool()
     def rsm_submit_change_request(request: str) -> dict:
@@ -251,9 +293,9 @@ def main(argv: list[str] | None = None) -> int:
     """
     parser = argparse.ArgumentParser(
         prog="rsm-mcp",
-        description="RSM MCP-Server (stdio). Exponiert genau vier Tools: "
-        "rsm_create_task, rsm_get_context, rsm_submit_change_request und "
-        "rsm_execute_change_request.",
+        description="RSM MCP-Server (stdio). Exponiert genau fünf Tools: "
+        "rsm_create_task, rsm_get_context, rsm_verify_replay, "
+        "rsm_submit_change_request und rsm_execute_change_request.",
     )
     parser.add_argument(
         "--db",

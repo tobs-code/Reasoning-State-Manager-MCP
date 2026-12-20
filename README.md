@@ -53,7 +53,7 @@ flowchart LR
     end
 
     subgraph Adapter["Transport adapter (optional)"]
-        MCP["MCP server (stdio)<br/>4 tools + contract resource"]
+        MCP["MCP server (stdio)<br/>5 tools + contract resource"]
     end
 
     subgraph Gateway["AgentGateway"]
@@ -128,13 +128,16 @@ Trust boundaries:
   replay/conflict semantics as execute; returns the task identity needed for
   all subsequent operations
 - `AgentGateway.get_context` — structured, bounded context documents
+- `AgentGateway.verify_replay` — read-only event-log/projection consistency
+  verification (Phase 10)
 - `AgentGateway.submit_change_request` — full validation report (check matrix,
   freshness, handoff consistency); never mutates
 - `AgentGateway.execute_change_request` — idempotent execution envelope with
   replay probes, stale-context detection, and explicit handling of unknown
   commit outcomes
-- MCP server over stdio exposing exactly four tools:
-  `rsm_create_task`, `rsm_get_context`, `rsm_submit_change_request`,
+- MCP server over stdio exposing exactly five tools:
+  `rsm_create_task`, `rsm_get_context`, `rsm_verify_replay`,
+  `rsm_submit_change_request`,
   `rsm_execute_change_request`, plus one read-only resource containing the
   complete request contract at `rsm://docs/request-contract/v1`
 
@@ -256,8 +259,8 @@ mutate state.
 python -m rsm.mcp_server --db state.sqlite
 ```
 
-The server exposes exactly four tools — `rsm_create_task`,
-`rsm_get_context`, `rsm_submit_change_request`,
+The server exposes exactly five tools — `rsm_create_task`,
+`rsm_get_context`, `rsm_verify_replay`, `rsm_submit_change_request`,
 `rsm_execute_change_request` — all delegating to
 one shared `AgentGateway`. It also exposes the complete request contract as
 the read-only MCP resource `rsm://docs/request-contract/v1` (`text/markdown`).
@@ -323,7 +326,7 @@ workspace root. Create that file inside the RSM checkout:
 
 After saving the file, VS Code detects the new server and asks for trust.
 Start or restart it via the **MCP: List Servers** command (Command Palette);
-once running, the four tools are offered to Copilot Chat like any other MCP
+once running, the five tools are offered to Copilot Chat like any other MCP
 tool.
 
 Newer VS Code versions also offer a Copilot-native format (`mcpServers` in
@@ -411,7 +414,7 @@ justified requirement.
 - [MCP Execute Integration](docs/rsm-mcp-execute-integration.md) — MCP adapter
   contract and verification notes
 - [MCP Request Contract](docs/rsm-mcp-request-contract.md) — authoritative
-  request schemas and JSON examples for all four MCP tools
+  request schemas and JSON examples for all five MCP tools
 - `AGENTS.MD` — binding architecture principles and working rules for
   contributors/agents
 - `docs/rsm-phase-*-draft.md`, `docs/rsm-phase-*-final.md` — historical phase

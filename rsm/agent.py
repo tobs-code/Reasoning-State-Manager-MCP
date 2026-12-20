@@ -272,6 +272,7 @@ _APPROVAL_FIELDS = {
     "approved_at",
     "scope",
 }
+_VERIFY_REPLAY_REQUEST_FIELDS = {"schema_version", "task_id"}
 
 _VALIDATION_CONTRACT_VERSIONS = {
     "context_document": 1,
@@ -299,6 +300,7 @@ _CREATE_TASK_CONTRACT_VERSIONS = {
     "execution": 1,
     "error_codes": 1,
 }
+_REPLAY_VERIFICATION_CONTRACT_VERSIONS = {"replay_verification": 1}
 _CREATE_TASK_CORE_OPERATION = "create_task"
 _CREATE_TASK_OPERATION = "CREATE_TASK"
 
@@ -427,6 +429,22 @@ class AgentGateway:
             return _execute_error_document("VALIDATION_ERROR", str(exc))
         except Exception:
             return _execute_error_document(
+                "INTERNAL_ERROR", "internal error", {"internal": True}
+            )
+
+    def verify_replay(self, request: Mapping | str | bytes) -> dict[str, Any]:
+        try:
+            return self._verify_replay(request)
+        except _Reject as exc:
+            return _error_document(exc.code, str(exc), exc.details)
+        except RequestTooLarge as exc:
+            return _error_document("REQUEST_TOO_LARGE", str(exc))
+        except ContextTooLarge as exc:
+            return _error_document("CONTEXT_TOO_LARGE", str(exc))
+        except ValidationError as exc:
+            return _error_document("VALIDATION_ERROR", str(exc))
+        except Exception:
+            return _error_document(
                 "INTERNAL_ERROR", "internal error", {"internal": True}
             )
 
@@ -589,6 +607,46 @@ class AgentGateway:
         if document_size > self._limits.max_context_document_bytes:
             raise ContextTooLarge("context document exceeds max_context_document_bytes")
         return document
+
+    # ------------------------------------------------------------------
+    # verify_replay (Phase 10, rein lesend)
+    # ------------------------------------------------------------------
+
+    def _verify_replay(self, request: Mapping | str | bytes) -> dict[str, Any]:
+        document_in = self._parse_input(request)
+        req = self._validate_verify_replay_request(document_in)
+        try:
+            result = self._manager.verify_replay(req["task_id"])
+        except Exception as exc:
+            raise _map_storage_error(exc) from exc
+        return {
+            "schema_version": 1,
+            "kind": "REPLAY_VERIFICATION",
+            "task_id": result.task_id,
+            "consistent": result.consistent,
+            "event_count": result.event_count,
+            "evaluated_at_sequence": result.event_count,
+            "scope": "events_1_to_evaluated_at_sequence",
+            "contract_versions": dict(_REPLAY_VERIFICATION_CONTRACT_VERSIONS),
+            "limitations": [
+                "Consistency between the event log and the reconstructed "
+                "projection under the implemented checks only; no guarantee "
+                "of truth, decision correctness or authorization",
+                "Covers only the task snapshot at read time; events "
+                "committed after the read transaction began are not included",
+            ],
+        }
+
+    def _validate_verify_replay_request(
+        self, doc: dict[str, Any]
+    ) -> dict[str, Any]:
+        _check_fields(doc, _VERIFY_REPLAY_REQUEST_FIELDS, "verify_replay request")
+        schema_version = _require_int(doc, "schema_version")
+        if schema_version != 1:
+            raise _Reject(
+                "UNSUPPORTED_SCHEMA_VERSION", "unsupported schema_version"
+            )
+        return {"task_id": _require_id(doc, "task_id")}
 
     # ------------------------------------------------------------------
     # submit_change_request

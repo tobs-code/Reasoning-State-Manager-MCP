@@ -1,6 +1,6 @@
 # RSM MCP Request Contract
 
-**Authoritative wire contract for the four MCP tools.** This document describes
+**Authoritative wire contract for the five MCP tools.** This document describes
 exactly what an MCP client must send so that requests are accepted without
 trial-and-error probing of validation errors. It was verified against the
 implementation (`rsm/agent.py`, `rsm/core.py`, `rsm/models.py`,
@@ -482,7 +482,61 @@ structural consistency check (`APPROVED_CONSISTENT` — **not** authorization).
 - Concurrent identical requests are not coalesced; the gateway does not offer
   full linearizability.
 
-## 9. Error codes (structured, inside the response — not transport errors)
+## 9. `rsm_verify_replay` — VerifyReplayRequest
+
+Read-only replay-integrity verification (Phase 10). Reconstructs the task
+state from its complete event log and compares it against the stored
+projection — all inside one consistent read snapshot. Never mutates,
+writes no events, records no idempotency entries.
+
+| Field | Required | Type | Constraints | Description |
+|---|---|---|---|---|
+| `schema_version` | yes | int | must be `1` | Contract version |
+| `task_id` | yes | str | non-empty | Task to verify |
+
+No other fields are allowed.
+
+```json
+{"schema_version": 1, "task_id": "<task_id>"}
+```
+
+Success response:
+
+```json
+{
+  "schema_version": 1,
+  "kind": "REPLAY_VERIFICATION",
+  "task_id": "<task_id>",
+  "consistent": true,
+  "event_count": 15,
+  "evaluated_at_sequence": 15,
+  "scope": "events_1_to_evaluated_at_sequence",
+  "contract_versions": {"replay_verification": 1},
+  "limitations": ["..."]
+}
+```
+
+- `consistent` is always `true` on success — there is **no** successful
+  `consistent: false` result. Detected inconsistencies are reported as
+  `INTEGRITY_VIOLATION` error documents.
+- `event_count` is the number of events in the task's log at the verified
+  snapshot; `evaluated_at_sequence` equals the task watermark covered by
+  the verification (`events 1..evaluated_at_sequence`). It is **not** a
+  database-wide sequence, does not guarantee the task remains at that
+  watermark afterwards, and does not cover events committed after the
+  read transaction began.
+- `consistent: true` establishes consistency between the event log and
+  the reconstructed projection **under the implemented checks only**
+  (event contiguity, payload contracts, aggregate lifecycles, projection
+  equality). It does not establish that recorded content is true, that
+  original decisions were correct, or that evidence is externally valid.
+  It is not an approval, not a transition prerequisite, and not an
+  execution.
+- Relevant error codes: `TASK_NOT_FOUND` (unknown task),
+  `INTEGRITY_VIOLATION` (any detected inconsistency), plus the generic
+  request/storage codes in §10.
+
+## 10. Error codes (structured, inside the response — not transport errors)
 
 | Code | Meaning |
 |---|---|
