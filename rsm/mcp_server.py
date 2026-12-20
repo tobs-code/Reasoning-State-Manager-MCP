@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -386,6 +387,61 @@ def build_server(
     return server
 
 
+_VALIDATION_LOG_PREFIXES = (
+    "Failed to validate request:",
+    "Failed to validate notification:",
+)
+
+
+class _TruncateValidationLogFilter(logging.Filter):
+    """Hält stderr klein genug für stdio-Clients ohne stderr-Drain.
+
+    Der MCP-SDK protokolliert bei ungültigen JSON-RPC-Requests den
+    vollständigen Pydantic-Validierungsfehler auf WARNING-Niveau. Dieser
+    Dump kann die OS-Pipe-Puffergröße überschreiten; ein stdio-Client, der
+    stderr per PIPE erfasst, ohne zu lesen, blockiert damit die
+    Event-Loop des Servers und die Session wedged. Die JSON-RPC-
+    Fehlerantwort an den Client bleibt unverändert; nur der Log-Datensatz
+    wird gekürzt. Der vollständige Originaltext wird zusätzlich als
+    DEBUG-Record dieses Moduls emittiert und ist damit bei aktiviertem
+    DEBUG-Logging weiterhin verfügbar.
+    """
+
+    _SHORT_MESSAGE = (
+        "Failed to validate protocol message "
+        "(full validation details suppressed; enable DEBUG logging)"
+    )
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            message = record.getMessage()
+        except Exception:  # pragma: no cover - defekte LogRecords durchreichen
+            return True
+        if message.startswith(_VALIDATION_LOG_PREFIXES):
+            logging.getLogger(__name__).debug(
+                "suppressed MCP validation detail: %s", message)
+            record.msg = self._SHORT_MESSAGE
+            record.args = ()
+        return True
+
+
+_GUARD_INSTALLED = False
+
+
+def _install_stdio_log_guard() -> None:
+    """Installiert den Logging-Filter auf dem Root-Logger (idempotent).
+
+    Das MCP-SDK nutzt `logging.warning(...)` (Root-Logger) für die
+    Validierungsfehler; der Filter wird daher dort registriert. Ein
+    Flag verhindert doppelte Filter bei wiederholtem Aufruf.
+    """
+    global _GUARD_INSTALLED
+    if _GUARD_INSTALLED:
+        return
+    _GUARD_INSTALLED = True
+    logging.getLogger().addFilter(_TruncateValidationLogFilter())
+
+
 def main(argv: list[str] | None = None) -> int:
     """Startet den MCP-Server über stdio.
 
@@ -409,6 +465,8 @@ def main(argv: list[str] | None = None) -> int:
         help="Pfad zur SQLite-Datenbank des Reasoning State Manager",
     )
     args = parser.parse_args(argv)
+
+    _install_stdio_log_guard()
 
     from rsm.clock import SystemClock
     from rsm.core import ReasoningStateManager
