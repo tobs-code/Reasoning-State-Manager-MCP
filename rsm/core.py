@@ -31,7 +31,7 @@ from .models import (AnalysisResult, ContextEvent, ContextEvidence, ContextHisto
                      ContextRelationship, ContextSnapshot, ContextTask,
                      ConflictReport, CoverageLink, CoverageReport, CoverageStatus,
                      DecisionDependencyState, DecisionDependencyValidity, DependencyResult,
-                     DependencyValidityReport,
+                     DependencyValidityReport, ForkLinkMapping, ForkProvenance,
                      GraphAnalysisResult, HistoricalContextObject, ImpactResult, ItemStatus, ItemType,
                      PrerequisiteAssessment,
                      RelationshipType, ReplayRecord, ReplayResult, RequirementCoverage, Snapshot,
@@ -53,6 +53,11 @@ _EVENT_CONTRACTS = MappingProxyType({
     "RELATIONSHIP_CREATED": ("RELATIONSHIP", "relationship"),
     "RELATIONSHIP_CHANGED": ("RELATIONSHIP", "relationship"),
     "RELATIONSHIP_REVOKED": ("RELATIONSHIP", "relationship"),
+    "TASK_FORK_RECORDED": ("TASK", "fork"),
+    "ITEM_FORKED": ("ITEM", "item"),
+    "EVIDENCE_FORKED": ("EVIDENCE", "evidence"),
+    "ITEM_EVIDENCE_FORKED": ("ITEM_EVIDENCE", "item_evidence"),
+    "RELATIONSHIP_FORKED": ("RELATIONSHIP", "relationship"),
 })
 _TASK_PAYLOAD_FIELDS = frozenset({"task_id", "title", "status", "created_at", "updated_at", "last_event_seq"})
 _ITEM_PAYLOAD_FIELDS = frozenset({"item_id", "task_id", "item_type", "status", "content", "content_revision", "metadata", "created_at", "updated_at", "version"})
@@ -70,9 +75,13 @@ _RELATIONSHIP_TYPE_VALUES = frozenset(rel_type.value for rel_type in Relationshi
 _RELATIONSHIP_STATUS_VALUES = frozenset({"ACTIVE", "REVOKED"})
 _RELATIONSHIP_IMMUTABLE_FIELDS = ("relationship_id", "task_id", "source_item_id", "source_item_task_id", "target_item_id", "target_item_task_id", "created_at", "created_by")
 _SYMMETRIC_RELATION_TYPES = frozenset({"RELATES_TO", "CONTRADICTS"})
-_ITEM_LIFECYCLE_EVENT_TYPES = frozenset({"ITEM_CREATED", "ITEM_TRANSITIONED"})
+_ITEM_LIFECYCLE_EVENT_TYPES = frozenset({"ITEM_CREATED", "ITEM_TRANSITIONED", "ITEM_FORKED"})
 _CREATED_EVENT_TYPES = frozenset({"ITEM_CREATED", "EVIDENCE_CREATED", "ITEM_EVIDENCE_LINKED"})
 _LINK_RELATION_VALUES = frozenset({"SUPPORTS", "CONTRADICTS", "CONTEXT"})
+_FORK_RECORD_FIELDS = frozenset({"task_id", "source_task_id", "source_sequence", "forked_at", "schema_version"})
+_FORK_ENTITY_REF_FIELDS = frozenset({"source_task_id", "source_sequence", "source_entity_id"})
+_FORK_LINK_REF_FIELDS = frozenset({"source_task_id", "source_sequence", "source_item_id", "source_evidence_id", "fork_item_id", "fork_evidence_id", "relation"})
+_FORK_REF_EVENT_TYPES = frozenset({"ITEM_FORKED", "EVIDENCE_FORKED", "ITEM_EVIDENCE_FORKED", "RELATIONSHIP_FORKED"})
 
 # Dispatcher für die Core-Request-Builder (Implementierungsschritt 1).
 # Schlüssel = Core-Methodenname = operation in idempotency_records.
@@ -85,6 +94,7 @@ _CORE_REQUEST_BUILDERS = {
     "create_relationship": "_core_request_create_relationship",
     "change_relationship": "_core_request_change_relationship",
     "revoke_relationship": "_core_request_revoke_relationship",
+    "fork_task": "_core_request_fork_task",
 }
 
 
@@ -302,6 +312,273 @@ class ReasoningStateManager:
             conn.execute("INSERT INTO tasks VALUES (?, ?, ?, ?, ?, ?)", tuple(task.values()))
             self._insert_event(conn, task_id, 1, "TASK", task_id, "TASK_CREATED", "task created", {"schema_version": 1, "task": task}, now)
             return self._save(conn, "create_task", idempotency_key, request, task, 1)
+
+    def fork_task(
+        self,
+        *,
+        idempotency_key: str,
+        source_task_id: str,
+        as_of_sequence: int | None = None,
+        title: str | None = None,
+    ) -> dict[str, Any]:
+        """Erzeugt atomar einen unabhängigen Fork eines historischen Task-Zustands."""
+        self._require_key(idempotency_key)
+        request = self._core_request_fork_task(
+            source_task_id=source_task_id,
+            as_of_sequence=as_of_sequence,
+            title=title,
+        )
+        with self.store.transaction() as conn:
+            old = self._idempotent(conn, "fork_task", idempotency_key, request)
+            if old is not None:
+                return old
+            historical = self._reconstruct_historical_on_conn(
+                conn,
+                request["source_task_id"],
+                request["as_of_sequence"],
+                allow_current=True,
+            )
+            source_sequence = historical.as_of_sequence
+            now = iso_now(self.clock)
+            fork_task_id = _new_id()
+            fork_title = request["title"] if request["title"] is not None else historical.task.data["title"]
+            task = {
+                "task_id": fork_task_id,
+                "title": fork_title,
+                "status": "ACTIVE",
+                "created_at": now,
+                "updated_at": now,
+                "last_event_seq": 1,
+            }
+            conn.execute(
+                "INSERT INTO tasks (task_id, title, status, created_at, updated_at, last_event_seq) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                tuple(task.values()),
+            )
+            self._insert_event(
+                conn, fork_task_id, 1, "TASK", fork_task_id, "TASK_CREATED",
+                "task created", {"schema_version": 1, "task": task}, now,
+            )
+
+            items = [entry.data for entry in historical.snapshot.items]
+            evidence = [entry.data for entry in historical.snapshot.evidence]
+            links = [entry.data for entry in historical.snapshot.item_evidence]
+            relationships = [entry.data for entry in historical.snapshot.relationships]
+            item_map = {item["item_id"]: _new_id() for item in items}
+            evidence_map = {ev["evidence_id"]: _new_id() for ev in evidence}
+            relationship_map = {rel["relationship_id"]: _new_id() for rel in relationships}
+
+            conn.execute(
+                "INSERT INTO task_forks (fork_task_id, source_task_id, source_sequence, forked_at, schema_version) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (fork_task_id, request["source_task_id"], source_sequence, now, 1),
+            )
+            fork_record = {
+                "task_id": fork_task_id,
+                "source_task_id": request["source_task_id"],
+                "source_sequence": source_sequence,
+                "forked_at": now,
+                "schema_version": 1,
+            }
+
+            def advance() -> tuple[int, dict[str, Any]]:
+                row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (fork_task_id,)).fetchone()
+                return self._advance_task(conn, row, now)
+
+            seq, task_projection = advance()
+            self._insert_event(
+                conn, fork_task_id, seq, "TASK", fork_task_id, "TASK_FORK_RECORDED",
+                "task forked", {"schema_version": 1, "fork": fork_record, "task": task_projection}, now,
+            )
+            final_task = task_projection
+
+            for source in items:
+                fork_item_id = item_map[source["item_id"]]
+                item = {
+                    **source,
+                    "item_id": fork_item_id,
+                    "task_id": fork_task_id,
+                }
+                conn.execute(
+                    "INSERT INTO items (item_id, task_id, item_type, status, content, content_revision, "
+                    "metadata_json, created_at, updated_at, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        item["item_id"], item["task_id"], item["item_type"], item["status"],
+                        item["content"], item["content_revision"], _json(item["metadata"]),
+                        item["created_at"], item["updated_at"], item["version"],
+                    ),
+                )
+                seq, task_projection = advance()
+                fork_ref = {
+                    "source_task_id": request["source_task_id"],
+                    "source_sequence": source_sequence,
+                    "source_entity_id": source["item_id"],
+                }
+                self._insert_event(
+                    conn, fork_task_id, seq, "ITEM", fork_item_id, "ITEM_FORKED",
+                    "item forked",
+                    {"schema_version": 1, "item": item, "task": task_projection, "fork_ref": fork_ref},
+                    now, None, item["status"], None, item["version"],
+                )
+                final_task = task_projection
+
+            for source in evidence:
+                fork_evidence_id = evidence_map[source["evidence_id"]]
+                ev = {
+                    **source,
+                    "evidence_id": fork_evidence_id,
+                    "task_id": fork_task_id,
+                }
+                conn.execute(
+                    "INSERT INTO evidence (evidence_id, task_id, kind, locator, content, content_hash, "
+                    "provenance_json, metadata_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        ev["evidence_id"], ev["task_id"], ev["kind"], ev["locator"],
+                        ev["content"], ev["content_hash"], _json(ev["provenance"]),
+                        _json(ev["metadata"]), ev["created_at"],
+                    ),
+                )
+                seq, task_projection = advance()
+                fork_ref = {
+                    "source_task_id": request["source_task_id"],
+                    "source_sequence": source_sequence,
+                    "source_entity_id": source["evidence_id"],
+                }
+                self._insert_event(
+                    conn, fork_task_id, seq, "EVIDENCE", fork_evidence_id, "EVIDENCE_FORKED",
+                    "evidence forked",
+                    {"schema_version": 1, "evidence": ev, "task": task_projection, "fork_ref": fork_ref},
+                    now,
+                )
+                final_task = task_projection
+
+            for source in links:
+                fork_item_id = item_map[source["item_id"]]
+                fork_evidence_id = evidence_map[source["evidence_id"]]
+                link = {
+                    "item_id": fork_item_id,
+                    "item_task_id": fork_task_id,
+                    "evidence_id": fork_evidence_id,
+                    "evidence_task_id": fork_task_id,
+                    "relation": source["relation"],
+                    "created_at": source["created_at"],
+                    "created_by": source.get("created_by"),
+                }
+                conn.execute(
+                    "INSERT INTO item_evidence (item_id, item_task_id, evidence_id, evidence_task_id, "
+                    "relation, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        link["item_id"], link["item_task_id"], link["evidence_id"],
+                        link["evidence_task_id"], link["relation"], link["created_at"],
+                        link.get("created_by"),
+                    ),
+                )
+                seq, task_projection = advance()
+                fork_ref = {
+                    "source_task_id": request["source_task_id"],
+                    "source_sequence": source_sequence,
+                    "source_item_id": source["item_id"],
+                    "source_evidence_id": source["evidence_id"],
+                    "fork_item_id": fork_item_id,
+                    "fork_evidence_id": fork_evidence_id,
+                    "relation": source["relation"],
+                }
+                self._insert_event(
+                    conn, fork_task_id, seq, "ITEM_EVIDENCE", fork_item_id, "ITEM_EVIDENCE_FORKED",
+                    "item-evidence link forked",
+                    {"schema_version": 1, "item_evidence": link, "task": task_projection, "fork_ref": fork_ref},
+                    now,
+                )
+                final_task = task_projection
+
+            for source in relationships:
+                fork_relationship_id = relationship_map[source["relationship_id"]]
+                source_item_id = item_map[source["source_item_id"]]
+                target_item_id = item_map[source["target_item_id"]]
+                if self._relationship_class(source["relation_type"]) == "SYMMETRIC" and source_item_id >= target_item_id:
+                    source_item_id, target_item_id = target_item_id, source_item_id
+                relation = {
+                    **source,
+                    "relationship_id": fork_relationship_id,
+                    "task_id": fork_task_id,
+                    "source_item_id": source_item_id,
+                    "source_item_task_id": fork_task_id,
+                    "target_item_id": target_item_id,
+                    "target_item_task_id": fork_task_id,
+                }
+                conn.execute(
+                    "INSERT INTO relationships (relationship_id, task_id, source_item_id, source_item_task_id, "
+                    "target_item_id, target_item_task_id, relation_type, status, relationship_version, "
+                    "created_at, updated_at, created_by, revoked_at, revoked_reason) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        relation["relationship_id"], relation["task_id"], relation["source_item_id"],
+                        relation["source_item_task_id"], relation["target_item_id"],
+                        relation["target_item_task_id"], relation["relation_type"], relation["status"],
+                        relation["relationship_version"], relation["created_at"], relation["updated_at"],
+                        relation["created_by"], relation["revoked_at"], relation["revoked_reason"],
+                    ),
+                )
+                seq, task_projection = advance()
+                fork_ref = {
+                    "source_task_id": request["source_task_id"],
+                    "source_sequence": source_sequence,
+                    "source_entity_id": source["relationship_id"],
+                }
+                self._insert_event(
+                    conn, fork_task_id, seq, "RELATIONSHIP", fork_relationship_id, "RELATIONSHIP_FORKED",
+                    "relationship forked",
+                    {"schema_version": 1, "relationship": relation, "task": task_projection, "fork_ref": fork_ref},
+                    now, None, relation["status"], None, relation["relationship_version"], actor="rsm-fork",
+                )
+                final_task = task_projection
+
+            for old_id, new_id in item_map.items():
+                conn.execute(
+                    "INSERT INTO fork_id_map (fork_task_id, entity_type, source_entity_id, fork_entity_id) "
+                    "VALUES (?, ?, ?, ?)",
+                    (fork_task_id, "ITEM", old_id, new_id),
+                )
+            for old_id, new_id in evidence_map.items():
+                conn.execute(
+                    "INSERT INTO fork_id_map (fork_task_id, entity_type, source_entity_id, fork_entity_id) "
+                    "VALUES (?, ?, ?, ?)",
+                    (fork_task_id, "EVIDENCE", old_id, new_id),
+                )
+            for old_id, new_id in relationship_map.items():
+                conn.execute(
+                    "INSERT INTO fork_id_map (fork_task_id, entity_type, source_entity_id, fork_entity_id) "
+                    "VALUES (?, ?, ?, ?)",
+                    (fork_task_id, "RELATIONSHIP", old_id, new_id),
+                )
+            for source in links:
+                conn.execute(
+                    "INSERT INTO fork_link_map (fork_task_id, source_item_id, source_evidence_id, relation, "
+                    "fork_item_id, fork_evidence_id) VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        fork_task_id, source["item_id"], source["evidence_id"], source["relation"],
+                        item_map[source["item_id"]], evidence_map[source["evidence_id"]],
+                    ),
+                )
+
+            response = {
+                "task": final_task,
+                "fork": {
+                    "fork_task_id": fork_task_id,
+                    "source_task_id": request["source_task_id"],
+                    "source_sequence": source_sequence,
+                    "forked_at": now,
+                },
+                "id_map": {
+                    "items": item_map,
+                    "evidence": evidence_map,
+                    "relationships": relationship_map,
+                },
+            }
+            return self._save(
+                conn, "fork_task", idempotency_key, request, response,
+                final_task["last_event_seq"],
+            )
 
     def add_item(self, *, idempotency_key: str, task_id: str, item_type: str, content: str, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
         self._require_key(idempotency_key)
@@ -1282,6 +1559,52 @@ class ReasoningStateManager:
         with self.store._read_transaction() as conn:
             return self._snapshot(conn, task_id)
 
+    def get_fork_provenance(self, *, task_id: str) -> ForkProvenance | None:
+        """Liest die Provenienzprojektion in einem Read-Snapshot; keine Integritätsprüfung."""
+        with self.store._read_transaction() as conn:
+            self._task(conn, task_id)
+            row = conn.execute(
+                "SELECT * FROM task_forks WHERE fork_task_id = ?", (task_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            item_map: dict[str, str] = {}
+            evidence_map: dict[str, str] = {}
+            relationship_map: dict[str, str] = {}
+            targets = {
+                "ITEM": item_map,
+                "EVIDENCE": evidence_map,
+                "RELATIONSHIP": relationship_map,
+            }
+            for mapping in conn.execute(
+                "SELECT entity_type, source_entity_id, fork_entity_id FROM fork_id_map "
+                "WHERE fork_task_id = ? ORDER BY entity_type, source_entity_id",
+                (task_id,),
+            ):
+                targets[mapping["entity_type"]][mapping["source_entity_id"]] = mapping["fork_entity_id"]
+            link_map = tuple(
+                ForkLinkMapping(
+                    link["source_item_id"], link["source_evidence_id"], link["relation"],
+                    link["fork_item_id"], link["fork_evidence_id"],
+                )
+                for link in conn.execute(
+                    "SELECT * FROM fork_link_map WHERE fork_task_id = ? "
+                    "ORDER BY source_item_id, source_evidence_id, relation",
+                    (task_id,),
+                )
+            )
+            return ForkProvenance(
+                fork_task_id=row["fork_task_id"],
+                source_task_id=row["source_task_id"],
+                source_sequence=row["source_sequence"],
+                forked_at=row["forked_at"],
+                schema_version=row["schema_version"],
+                item_id_map=item_map,
+                evidence_id_map=evidence_map,
+                relationship_id_map=relationship_map,
+                link_map=link_map,
+            )
+
     def verify_replay(self, task_id: str) -> ReplayResult:
         with self.store._read_transaction() as conn:
             return self._verify_replay(conn, task_id)
@@ -1362,31 +1685,48 @@ class ReasoningStateManager:
 
     def reconstruct_historical_context(self, *, task_id: str, as_of_sequence: int) -> HistoricalContextObject:
         with self.store._read_transaction() as conn:
-            task_row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
-            if task_row is None:
-                raise TaskNotFound(task_id)
-            watermark = task_row["last_event_seq"]
-            if type(watermark) is not int or watermark < 1:
-                raise IntegrityViolation("task watermark is invalid")
-            if conn.execute("SELECT 1 FROM events WHERE task_id = ? AND event_seq = ? LIMIT 1", (task_id, watermark)).fetchone() is None:
-                raise IntegrityViolation("task watermark has no corresponding event")
-            if conn.execute("SELECT 1 FROM events WHERE task_id = ? AND event_seq > ? LIMIT 1", (task_id, watermark)).fetchone() is not None:
-                raise IntegrityViolation("task watermark disagrees with event history")
+            return self._reconstruct_historical_on_conn(conn, task_id, as_of_sequence)
+
+    def _reconstruct_historical_on_conn(
+        self,
+        conn: sqlite3.Connection,
+        task_id: str,
+        as_of_sequence: int | None,
+        *,
+        allow_current: bool = False,
+    ) -> HistoricalContextObject:
+        task_row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+        if task_row is None:
+            raise TaskNotFound(task_id)
+        watermark = task_row["last_event_seq"]
+        if type(watermark) is not int or watermark < 1:
+            raise IntegrityViolation("task watermark is invalid")
+        if conn.execute("SELECT 1 FROM events WHERE task_id = ? AND event_seq = ? LIMIT 1", (task_id, watermark)).fetchone() is None:
+            raise IntegrityViolation("task watermark has no corresponding event")
+        if conn.execute("SELECT 1 FROM events WHERE task_id = ? AND event_seq > ? LIMIT 1", (task_id, watermark)).fetchone() is not None:
+            raise IntegrityViolation("task watermark disagrees with event history")
+        if as_of_sequence is None and allow_current:
+            target_sequence = watermark
+        else:
             if type(as_of_sequence) is not int or as_of_sequence < 1 or as_of_sequence > watermark:
                 raise ValidationError("invalid as_of_sequence")
-            rows = conn.execute("SELECT * FROM events WHERE task_id = ? AND event_seq <= ? ORDER BY event_seq", (task_id, as_of_sequence)).fetchall()
-            rebuilt, provenance = self._replay_prefix(rows, task_id, as_of_sequence)
-            task = dict(rebuilt["task"])
-            task["last_event_seq"] = as_of_sequence
-            task_context = ContextTask(task, provenance["task"])
-            snapshot = ContextSnapshot(
-                as_of_sequence,
-                tuple(ContextItem(value, provenance["items"][key]) for key, value in sorted(rebuilt["items"].items())),
-                tuple(ContextEvidence(value, provenance["evidence"][key]) for key, value in sorted(rebuilt["evidence"].items())),
-                tuple(ContextItemEvidence(value, provenance["item_evidence"][key]) for key, value in sorted(rebuilt["item_evidence"].items(), key=lambda entry: entry[0])),
-                tuple(ContextRelationship(value, provenance["relationships"][key]) for key, value in sorted(rebuilt["relationships"].items())),
-            )
-            return HistoricalContextObject(1, as_of_sequence, watermark, task_context, snapshot)
+            target_sequence = as_of_sequence
+        rows = conn.execute(
+            "SELECT * FROM events WHERE task_id = ? AND event_seq <= ? ORDER BY event_seq",
+            (task_id, target_sequence),
+        ).fetchall()
+        rebuilt, provenance = self._replay_prefix(rows, task_id, target_sequence)
+        task = dict(rebuilt["task"])
+        task["last_event_seq"] = target_sequence
+        task_context = ContextTask(task, provenance["task"])
+        snapshot = ContextSnapshot(
+            target_sequence,
+            tuple(ContextItem(value, provenance["items"][key]) for key, value in sorted(rebuilt["items"].items())),
+            tuple(ContextEvidence(value, provenance["evidence"][key]) for key, value in sorted(rebuilt["evidence"].items())),
+            tuple(ContextItemEvidence(value, provenance["item_evidence"][key]) for key, value in sorted(rebuilt["item_evidence"].items(), key=lambda entry: entry[0])),
+            tuple(ContextRelationship(value, provenance["relationships"][key]) for key, value in sorted(rebuilt["relationships"].items())),
+        )
+        return HistoricalContextObject(1, target_sequence, watermark, task_context, snapshot)
 
     def _snapshot(self, conn: sqlite3.Connection, task_id: str, task_row: sqlite3.Row | None = None) -> Snapshot:
         task = dict(task_row if task_row is not None else self._task(conn, task_id))
@@ -1416,10 +1756,61 @@ class ReasoningStateManager:
             raise IntegrityViolation("item_evidence projection differs from replay")
         if _json(list(actual.relationships)) != _json(sorted(rebuilt["relationships"].values(), key=lambda x: x["relationship_id"])):
             raise IntegrityViolation("relationship projection differs from replay")
+        self._verify_fork_projection(conn, task_id, rebuilt)
         return ReplayResult(task_id, len(rows), True)
+
+    def _verify_fork_projection(self, conn: sqlite3.Connection, task_id: str, rebuilt: dict[str, Any]) -> None:
+        expected_fork = rebuilt["fork"]
+        fork_row = conn.execute(
+            "SELECT * FROM task_forks WHERE fork_task_id = ?", (task_id,)
+        ).fetchone()
+        actual_fork = dict(fork_row) if fork_row is not None else None
+        if expected_fork is None:
+            if actual_fork is not None:
+                raise IntegrityViolation("fork provenance projection exists for a non-fork task")
+        elif actual_fork is None or _json(actual_fork) != _json(expected_fork):
+            raise IntegrityViolation("fork provenance projection differs from replay")
+        actual_id_map = sorted(
+            (row["entity_type"], row["source_entity_id"], row["fork_entity_id"])
+            for row in conn.execute(
+                "SELECT entity_type, source_entity_id, fork_entity_id FROM fork_id_map "
+                "WHERE fork_task_id = ?", (task_id,)
+            )
+        )
+        expected_id_map = sorted(
+            (entity_type, source_id, fork_id)
+            for (entity_type, source_id), fork_id in rebuilt["id_map"].items()
+        )
+        if actual_id_map != expected_id_map:
+            raise IntegrityViolation("fork id map projection differs from replay")
+        actual_link_map = sorted(
+            (
+                row["source_item_id"], row["source_evidence_id"], row["relation"],
+                row["fork_item_id"], row["fork_evidence_id"],
+            )
+            for row in conn.execute(
+                "SELECT source_item_id, source_evidence_id, relation, fork_item_id, "
+                "fork_evidence_id FROM fork_link_map WHERE fork_task_id = ?",
+                (task_id,),
+            )
+        )
+        expected_link_map = sorted(
+            (source_item, source_evidence, relation, fork_item, fork_evidence)
+            for (source_item, source_evidence, relation), (fork_item, fork_evidence)
+            in rebuilt["link_map"].items()
+        )
+        if actual_link_map != expected_link_map:
+            raise IntegrityViolation("fork link map projection differs from replay")
 
     def _replay_prefix(self, rows: list[sqlite3.Row], task_id: str, target: int, *, rebuilt: dict[str, Any] | None = None, active_relationships: set[tuple[str, str, str, str]] | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
         rebuilt = rebuilt or {"task": None, "items": {}, "evidence": {}, "item_evidence": {}, "relationships": {}}
+        rebuilt.setdefault("fork", None)
+        rebuilt.setdefault("id_map", {})
+        rebuilt.setdefault("id_map_reverse", set())
+        rebuilt.setdefault("link_map", {})
+        rebuilt.setdefault("link_map_reverse", set())
+        rebuilt.setdefault("fork_group", 0)
+        rebuilt.setdefault("fork_group_key", None)
         active_relationships = active_relationships or set()
         provenance = {"task": None, "items": {}, "evidence": {}, "item_evidence": {}, "relationships": {}}
         if len(rows) != target:
@@ -1433,11 +1824,30 @@ class ReasoningStateManager:
             self._validate_event_contract(row, payload, task_id, expected)
             event_type = row["event_type"]
             event_id = row["event_id"]
+            if rebuilt["fork"] is not None and event_type not in _FORK_REF_EVENT_TYPES and event_type != "TASK_FORK_RECORDED":
+                rebuilt["fork_group"] = 5
+            if event_type in _FORK_REF_EVENT_TYPES:
+                self._validate_fork_event_order(rebuilt, payload, event_type)
             if event_type == "TASK_CREATED":
                 if rebuilt["task"] is not None:
                     raise IntegrityViolation("task history contains multiple TASK_CREATED events")
                 rebuilt["task"] = payload["task"]
                 provenance["task"] = ContextProvenance("event_log", task_id, expected, event_id)
+            elif event_type == "TASK_FORK_RECORDED":
+                if rebuilt["fork"] is not None:
+                    raise IntegrityViolation("task history contains multiple TASK_FORK_RECORDED events")
+                if expected != 2:
+                    raise IntegrityViolation("TASK_FORK_RECORDED must be the second task event")
+                fork = payload["fork"]
+                rebuilt["fork"] = {
+                    "fork_task_id": fork["task_id"],
+                    "source_task_id": fork["source_task_id"],
+                    "source_sequence": fork["source_sequence"],
+                    "forked_at": fork["forked_at"],
+                    "schema_version": fork["schema_version"],
+                }
+                rebuilt["fork_group"] = 0
+                rebuilt["fork_group_key"] = None
             elif event_type == "ITEM_CREATED" or event_type == "ITEM_TRANSITIONED":
                 item = payload["item"]
                 item_id = item["item_id"]
@@ -1453,11 +1863,26 @@ class ReasoningStateManager:
                         raise IntegrityViolation("item transition has no matching prior state")
                 rebuilt["items"][item_id] = item
                 provenance["items"][item_id] = ContextProvenance("event_log", task_id, expected, event_id)
-            elif event_type == "EVIDENCE_CREATED":
+            elif event_type == "ITEM_FORKED":
+                self._check_fork_event_reference(rebuilt, payload, event_type)
+                item = payload["item"]
+                item_id = item["item_id"]
+                if item_id in rebuilt["items"]:
+                    raise IntegrityViolation("item was created twice")
+                source_id = payload["fork_ref"]["source_entity_id"]
+                self._register_fork_id(rebuilt, "ITEM", source_id, item_id)
+                rebuilt["items"][item_id] = item
+                provenance["items"][item_id] = ContextProvenance("event_log", task_id, expected, event_id)
+            elif event_type == "EVIDENCE_CREATED" or event_type == "EVIDENCE_FORKED":
                 evidence = payload["evidence"]
                 evidence_id = evidence["evidence_id"]
                 if evidence_id in rebuilt["evidence"]:
                     raise IntegrityViolation("evidence was created twice")
+                if event_type == "EVIDENCE_FORKED":
+                    self._check_fork_event_reference(rebuilt, payload, event_type)
+                    self._register_fork_id(
+                        rebuilt, "EVIDENCE", payload["fork_ref"]["source_entity_id"], evidence_id
+                    )
                 rebuilt["evidence"][evidence_id] = evidence
                 provenance["evidence"][evidence_id] = ContextProvenance("event_log", task_id, expected, event_id)
             elif event_type == "ITEM_EVIDENCE_LINKED":
@@ -1469,11 +1894,48 @@ class ReasoningStateManager:
                     raise IntegrityViolation("item-evidence link was created twice")
                 rebuilt["item_evidence"][key] = link
                 provenance["item_evidence"][key] = ContextProvenance("event_log", task_id, expected, event_id)
+            elif event_type == "ITEM_EVIDENCE_FORKED":
+                self._check_fork_event_reference(rebuilt, payload, event_type)
+                link = payload["item_evidence"]
+                ref = payload["fork_ref"]
+                if link["item_id"] not in rebuilt["items"] or link["evidence_id"] not in rebuilt["evidence"]:
+                    raise IntegrityViolation("item-evidence link references a future or missing aggregate")
+                key = self._link_key(link)
+                if key in rebuilt["item_evidence"]:
+                    raise IntegrityViolation("item-evidence link was created twice")
+                mapped_item = rebuilt["id_map"].get(("ITEM", ref["source_item_id"]))
+                mapped_evidence = rebuilt["id_map"].get(("EVIDENCE", ref["source_evidence_id"]))
+                if mapped_item is None or mapped_evidence is None:
+                    raise IntegrityViolation("forked item-evidence link has no source mapping")
+                if (mapped_item != link["item_id"] or mapped_evidence != link["evidence_id"]
+                        or ref["fork_item_id"] != link["item_id"]
+                        or ref["fork_evidence_id"] != link["evidence_id"]):
+                    raise IntegrityViolation("forked item-evidence link mapping disagrees with entity")
+                source_key = (ref["source_item_id"], ref["source_evidence_id"], ref["relation"])
+                fork_key = (link["item_id"], link["evidence_id"], link["relation"])
+                if source_key in rebuilt["link_map"] or fork_key in rebuilt["link_map_reverse"]:
+                    raise IntegrityViolation("forked item-evidence link identity is duplicated")
+                rebuilt["link_map"][source_key] = (link["item_id"], link["evidence_id"])
+                rebuilt["link_map_reverse"].add(fork_key)
+                rebuilt["item_evidence"][key] = link
+                provenance["item_evidence"][key] = ContextProvenance("event_log", task_id, expected, event_id)
             elif event_type == "RELATIONSHIP_CREATED":
                 relationship = payload["relationship"]
                 if relationship["relationship_id"] in rebuilt["relationships"]:
                     raise IntegrityViolation("relationship was created twice")
                 self._apply_relationship_created(rebuilt, active_relationships, relationship)
+                rebuilt["relationships"][relationship["relationship_id"]] = relationship
+                provenance["relationships"][relationship["relationship_id"]] = ContextProvenance("event_log", task_id, expected, event_id)
+            elif event_type == "RELATIONSHIP_FORKED":
+                self._check_fork_event_reference(rebuilt, payload, event_type)
+                relationship = payload["relationship"]
+                if relationship["relationship_id"] in rebuilt["relationships"]:
+                    raise IntegrityViolation("relationship was created twice")
+                self._apply_relationship_forked(rebuilt, active_relationships, relationship)
+                self._register_fork_id(
+                    rebuilt, "RELATIONSHIP", payload["fork_ref"]["source_entity_id"],
+                    relationship["relationship_id"],
+                )
                 rebuilt["relationships"][relationship["relationship_id"]] = relationship
                 provenance["relationships"][relationship["relationship_id"]] = ContextProvenance("event_log", task_id, expected, event_id)
             elif event_type in {"RELATIONSHIP_CHANGED", "RELATIONSHIP_REVOKED"}:
@@ -1497,6 +1959,65 @@ class ReasoningStateManager:
         if sum(row["event_type"] == "TASK_CREATED" for row in rows) != 1:
             raise IntegrityViolation("task history must contain exactly one TASK_CREATED event")
         return rebuilt, provenance
+
+    @staticmethod
+    def _validate_fork_event_order(rebuilt: dict[str, Any], payload: dict[str, Any], event_type: str) -> None:
+        if rebuilt["fork"] is None:
+            raise IntegrityViolation(f"{event_type} requires a recorded fork")
+        rank = {
+            "ITEM_FORKED": 1,
+            "EVIDENCE_FORKED": 2,
+            "ITEM_EVIDENCE_FORKED": 3,
+            "RELATIONSHIP_FORKED": 4,
+        }[event_type]
+        current = rebuilt["fork_group"]
+        if current >= 5 or rank < current:
+            raise IntegrityViolation("fork events are out of canonical order")
+        ref = payload["fork_ref"]
+        if event_type == "ITEM_EVIDENCE_FORKED":
+            key: Any = (ref["source_item_id"], ref["source_evidence_id"], ref["relation"])
+        else:
+            key = ref["source_entity_id"]
+        if rank == current:
+            if rebuilt["fork_group_key"] is not None and key <= rebuilt["fork_group_key"]:
+                raise IntegrityViolation("fork events are not sorted by source identity")
+        else:
+            rebuilt["fork_group"] = rank
+        rebuilt["fork_group_key"] = key
+
+    @staticmethod
+    def _check_fork_event_reference(rebuilt: dict[str, Any], payload: dict[str, Any], event_type: str) -> None:
+        fork = rebuilt["fork"]
+        ref = payload.get("fork_ref")
+        if fork is None or not isinstance(ref, dict):
+            raise IntegrityViolation(f"{event_type} requires a recorded fork")
+        if (ref.get("source_task_id") != fork["source_task_id"]
+                or ref.get("source_sequence") != fork["source_sequence"]):
+            raise IntegrityViolation(f"{event_type} provenance disagrees with TASK_FORK_RECORDED")
+
+    @staticmethod
+    def _register_fork_id(rebuilt: dict[str, Any], entity_type: str, source_id: str, fork_id: str) -> None:
+        key = (entity_type, source_id)
+        reverse = (entity_type, fork_id)
+        if key in rebuilt["id_map"] or reverse in rebuilt["id_map_reverse"]:
+            raise IntegrityViolation("fork id mapping is duplicated")
+        rebuilt["id_map"][key] = fork_id
+        rebuilt["id_map_reverse"].add(reverse)
+
+    def _apply_relationship_forked(
+        self,
+        rebuilt: dict[str, Any],
+        active_relationships: set[tuple[str, str, str, str]],
+        relationship: dict[str, Any],
+    ) -> None:
+        if (relationship["source_item_id"] not in rebuilt["items"]
+                or relationship["target_item_id"] not in rebuilt["items"]):
+            raise IntegrityViolation("relationship endpoint is missing during replay")
+        if relationship["status"] == "ACTIVE":
+            identity = self._relationship_identity(relationship)
+            if identity in active_relationships:
+                raise IntegrityViolation("duplicate active relationship identity")
+            active_relationships.add(identity)
 
     def _validate_event_contract(self, row: sqlite3.Row, payload: dict[str, Any], task_id: str, sequence: int) -> None:
         if payload.get("schema_version") != 1:
@@ -1544,25 +2065,70 @@ class ReasoningStateManager:
         entity_task_id = entity.get("task_id", entity.get("item_task_id"))
         if entity_task_id != task_id:
             raise IntegrityViolation("event payload entity belongs to another task")
-        if event_type == "ITEM_EVIDENCE_LINKED" and entity.get("evidence_task_id") != task_id:
+        if event_type in {"ITEM_EVIDENCE_LINKED", "ITEM_EVIDENCE_FORKED"} and entity.get("evidence_task_id") != task_id:
             raise IntegrityViolation("linked evidence belongs to another task")
         if event_type in _ITEM_LIFECYCLE_EVENT_TYPES:
             if set(entity) != _ITEM_PAYLOAD_FIELDS:
                 raise IntegrityViolation("item payload fields are invalid")
             if (type(entity["item_id"]) is not str or not entity["item_id"] or type(entity["item_type"]) is not str or entity["item_type"] not in _ITEM_TYPE_VALUES or type(entity["status"]) is not str or entity["status"] not in _ITEM_STATUS_VALUES or type(entity["content"]) is not str or type(entity["content_revision"]) is not int or entity["content_revision"] < 1 or type(entity["metadata"]) is not dict or type(entity["created_at"]) is not str or type(entity["updated_at"]) is not str or type(entity["version"]) is not int or entity["version"] < 1):
                 raise IntegrityViolation("item payload values are invalid")
-        elif event_type == "EVIDENCE_CREATED":
+        elif event_type in {"EVIDENCE_CREATED", "EVIDENCE_FORKED"}:
             if set(entity) != _EVIDENCE_PAYLOAD_FIELDS:
                 raise IntegrityViolation("evidence payload fields are invalid")
             if (type(entity["evidence_id"]) is not str or not entity["evidence_id"] or type(entity["kind"]) is not str or not entity["kind"] or (entity["locator"] is not None and type(entity["locator"]) is not str) or type(entity["content"]) is not str or type(entity["content_hash"]) is not str or not entity["content_hash"] or type(entity["provenance"]) is not dict or type(entity["metadata"]) is not dict or type(entity["created_at"]) is not str):
                 raise IntegrityViolation("evidence payload values are invalid")
-        if event_type == "ITEM_EVIDENCE_LINKED":
+        if event_type in {"ITEM_EVIDENCE_LINKED", "ITEM_EVIDENCE_FORKED"}:
             if not _LINK_REQUIRED_FIELDS.issubset(entity):
                 raise IntegrityViolation("item-evidence payload is incomplete")
+            if event_type == "ITEM_EVIDENCE_FORKED":
+                if set(entity) != _LINK_REQUIRED_FIELDS | {"created_by"}:
+                    raise IntegrityViolation("forked item-evidence payload fields are invalid")
+                if entity["created_by"] is not None and type(entity["created_by"]) is not str:
+                    raise IntegrityViolation("forked item-evidence created_by is invalid")
             if any(not isinstance(entity[field], str) or not entity[field] for field in _LINK_REQUIRED_FIELDS):
                 raise IntegrityViolation("item-evidence payload has invalid field types")
             if entity["relation"] not in _LINK_RELATION_VALUES:
                 raise IntegrityViolation("item-evidence payload has invalid relation")
+        if event_type == "TASK_FORK_RECORDED":
+            if set(entity) != _FORK_RECORD_FIELDS:
+                raise IntegrityViolation("fork provenance payload fields are invalid")
+            if (type(entity["task_id"]) is not str or not entity["task_id"]
+                    or entity["task_id"] != task_id
+                    or type(entity["source_task_id"]) is not str or not entity["source_task_id"]
+                    or entity["source_task_id"] == task_id
+                    or type(entity["source_sequence"]) is not int or entity["source_sequence"] < 1
+                    or type(entity["forked_at"]) is not str or not entity["forked_at"]
+                    or entity["schema_version"] != 1
+                    or entity["forked_at"] != row["created_at"]):
+                raise IntegrityViolation("fork provenance payload values are invalid")
+        elif event_type in _FORK_REF_EVENT_TYPES:
+            ref = payload.get("fork_ref")
+            required_ref_fields = (
+                _FORK_LINK_REF_FIELDS
+                if event_type == "ITEM_EVIDENCE_FORKED"
+                else _FORK_ENTITY_REF_FIELDS
+            )
+            if not isinstance(ref, dict) or set(ref) != required_ref_fields:
+                raise IntegrityViolation("fork event provenance is incomplete")
+            if (type(ref["source_task_id"]) is not str or not ref["source_task_id"]
+                    or ref["source_task_id"] == task_id
+                    or type(ref["source_sequence"]) is not int or ref["source_sequence"] < 1):
+                raise IntegrityViolation("fork event provenance values are invalid")
+            if event_type == "ITEM_EVIDENCE_FORKED":
+                if any(type(ref[field]) is not str or not ref[field] for field in required_ref_fields if field not in {"source_sequence", "relation"}):
+                    raise IntegrityViolation("fork link provenance fields are invalid")
+                if ref["relation"] not in _LINK_RELATION_VALUES:
+                    raise IntegrityViolation("fork link provenance has invalid relation")
+                if (ref["fork_item_id"] != entity["item_id"]
+                        or ref["fork_evidence_id"] != entity["evidence_id"]
+                        or ref["relation"] != entity["relation"]):
+                    raise IntegrityViolation("fork link provenance disagrees with entity")
+            else:
+                if type(ref["source_entity_id"]) is not str or not ref["source_entity_id"]:
+                    raise IntegrityViolation("fork entity provenance is invalid")
+                entity_id = entity.get("relationship_id") or entity.get("item_id") or entity.get("evidence_id")
+                if ref["source_entity_id"] == entity_id:
+                    raise IntegrityViolation("fork source and target identity must differ")
         if event_meta.get("task_id") != row["task_id"]:
             raise IntegrityViolation("event header task_id disagrees with payload")
         header_fields = _EVENT_HEADER_FIELDS
@@ -1579,7 +2145,7 @@ class ReasoningStateManager:
         if event_meta["aggregate_type"] != aggregate_type:
             raise IntegrityViolation("event aggregate type is invalid for event type")
         expected_id = entity.get("relationship_id") or entity.get("item_id") or entity.get("evidence_id") or entity.get("task_id")
-        if event_type == "ITEM_EVIDENCE_LINKED":
+        if event_type in {"ITEM_EVIDENCE_LINKED", "ITEM_EVIDENCE_FORKED"}:
             expected_id = entity.get("item_id")
         if event_meta["aggregate_id"] != expected_id:
             raise IntegrityViolation("event aggregate id is invalid for payload")
@@ -1595,16 +2161,25 @@ class ReasoningStateManager:
                     raise IntegrityViolation("invalid RELATIONSHIP_CHANGED header")
                 if entity["status"] != "ACTIVE" or entity["relationship_version"] != row["new_version"] or entity["updated_at"] != row["created_at"] or entity["revoked_at"] is not None or entity["revoked_reason"] is not None:
                     raise IntegrityViolation("invalid RELATIONSHIP_CHANGED projection")
-            else:
+            elif event_type == "RELATIONSHIP_REVOKED":
                 if row["previous_status"] != "ACTIVE" or row["new_status"] != "REVOKED" or type(row["previous_version"]) is not int or type(row["new_version"]) is not int or row["new_version"] != row["previous_version"] + 1:
                     raise IntegrityViolation("invalid RELATIONSHIP_REVOKED header")
                 if entity["status"] != "REVOKED" or entity["relationship_version"] != row["new_version"] or entity["updated_at"] != row["created_at"] or entity["revoked_at"] != row["created_at"]:
                     raise IntegrityViolation("invalid RELATIONSHIP_REVOKED projection")
+            else:
+                if (row["previous_status"] is not None or row["previous_version"] is not None
+                        or row["new_status"] != entity["status"]
+                        or row["new_version"] != entity["relationship_version"]):
+                    raise IntegrityViolation("invalid RELATIONSHIP_FORKED header")
         elif event_type == "TASK_CREATED":
             if sequence != 1 or row["previous_status"] is not None or row["new_status"] is not None or row["previous_version"] is not None or row["new_version"] is not None:
                 raise IntegrityViolation("invalid TASK_CREATED header")
             if task.get("created_at") != row["created_at"]:
                 raise IntegrityViolation("TASK_CREATED timestamp disagrees with payload")
+        elif event_type == "TASK_FORK_RECORDED":
+            if (row["previous_status"] is not None or row["new_status"] is not None
+                    or row["previous_version"] is not None or row["new_version"] is not None):
+                raise IntegrityViolation("invalid TASK_FORK_RECORDED header")
         elif event_type in _CREATED_EVENT_TYPES:
             if any(row[field] is not None for field in ("previous_status", "new_status", "previous_version", "new_version")):
                 raise IntegrityViolation(f"invalid {event_type} status/version header")
@@ -1613,6 +2188,13 @@ class ReasoningStateManager:
                 raise IntegrityViolation(f"{event_type} timestamp disagrees with payload")
             if event_type == "ITEM_CREATED" and entity["version"] != 1:
                 raise IntegrityViolation("ITEM_CREATED must start at version 1")
+        elif event_type == "ITEM_FORKED":
+            if (row["previous_status"] is not None or row["previous_version"] is not None
+                    or row["new_status"] != entity["status"] or row["new_version"] != entity["version"]):
+                raise IntegrityViolation("invalid ITEM_FORKED header")
+        elif event_type in {"EVIDENCE_FORKED", "ITEM_EVIDENCE_FORKED"}:
+            if any(row[field] is not None for field in ("previous_status", "new_status", "previous_version", "new_version")):
+                raise IntegrityViolation(f"invalid {event_type} status/version header")
         else:
             if row["previous_status"] != payload.get("previous_status") or row["previous_version"] != payload.get("previous_version"):
                 raise IntegrityViolation("transition previous state disagrees with payload")
@@ -1818,6 +2400,25 @@ class ReasoningStateManager:
         reason = ReasoningStateManager._relationship_text(reason, "reason", 2000)
         actor = ReasoningStateManager._relationship_text(actor, "actor", 128)
         return {"relationship_id": relationship_id, "expected_version": expected_version, "reason": reason, "actor": actor}
+
+    @staticmethod
+    def _core_request_fork_task(
+        *,
+        source_task_id: str,
+        as_of_sequence: int | None = None,
+        title: str | None = None,
+    ) -> dict[str, Any]:
+        if type(source_task_id) is not str or not source_task_id.strip():
+            raise ValidationError("source_task_id must be non-empty")
+        if as_of_sequence is not None and type(as_of_sequence) is not int:
+            raise ValidationError("invalid as_of_sequence")
+        if title is not None:
+            title = ReasoningStateManager._text(title, "title")
+        return {
+            "source_task_id": source_task_id,
+            "as_of_sequence": as_of_sequence,
+            "title": title,
+        }
 
     def _idempotent_record(self, conn: sqlite3.Connection, operation: str, key: str, request: Any) -> ReplayRecord | None:
         row = conn.execute("SELECT request_hash, response_json FROM idempotency_records WHERE operation = ? AND idempotency_key = ?", (operation, key)).fetchone()

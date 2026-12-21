@@ -284,6 +284,32 @@ class DependencyValidityReport(NamedTuple):
 
 
 @dataclass(frozen=True)
+class ForkLinkMapping:
+    """Persistierte Zuordnung eines Item-Evidence-Links."""
+
+    source_item_id: str
+    source_evidence_id: str
+    relation: str
+    fork_item_id: str
+    fork_evidence_id: str
+
+
+@dataclass(frozen=True)
+class ForkProvenance:
+    """Projektionssicht der Fork-Provenienz; kein Integritätsnachweis."""
+
+    fork_task_id: str
+    source_task_id: str
+    source_sequence: int
+    forked_at: str
+    schema_version: int
+    item_id_map: dict[str, str]
+    evidence_id_map: dict[str, str]
+    relationship_id_map: dict[str, str]
+    link_map: tuple[ForkLinkMapping, ...]
+
+
+@dataclass(frozen=True)
 class ReplayResult:
     task_id: str
     event_count: int

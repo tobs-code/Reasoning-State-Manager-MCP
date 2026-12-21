@@ -31,8 +31,8 @@ Grundlegende Architekturziele (Priorität absteigend):
 
 Stand: Die Implementierung der Phasen 1 bis 10 ist abgeschlossen und stellt
 einen stabilen Meilenstein dar (Meilenstein-Commit `62a079e`). Der
-zuletzt verifizierte vollständige Testlauf meldet `1176 passed,
-699 subtests` (`python -m pytest tests/`, Python 3.14). Es gibt keine
+zuletzt verifizierte vollständige Testlauf meldet `1202 passed,
+712 subtests` (`python -m pytest tests/`, Python 3.14). Es gibt keine
 aktive Entwicklungsphase. Weitere Änderungen erfordern einen konkreten Auftrag,
 reproduzierbare Fehler oder nachgewiesene Einschränkungen — keine
 spekulative Feature-Erweiterung.
@@ -126,7 +126,7 @@ Alle Module liegen im Paket `rsm/`.
 Write-Pfade (persistente Mutationen) ausschließlich über die Core-Methoden
 `create_task`, `add_item`, `add_evidence`, `link_evidence`,
 `create_relationship`, `change_relationship`, `revoke_relationship`,
-`apply_transition` — alle mit `idempotency_key`, alle in
+`apply_transition`, `fork_task` — alle mit `idempotency_key`, alle in
 `store.transaction()`.
 
 Die Gateway-Methoden `create_task` und `execute_change_request` sind keine
@@ -137,7 +137,8 @@ Core-Methoden innerhalb der Idempotenzklammer (Probe → Gates → Core-Aufruf
 Read-only-Pfade (keine Mutation, keine Events, keine Idempotency-Records):
 alle übrigen Core-Methoden (`get_*`, `list_*`, `propose_transition`,
 `verify_replay`, `reconstruct_*`, `analyze_*`, `validate_change`,
-`idempotent_replay`, `get_snapshot`, `get_events`) sowie die
+`idempotent_replay`, `get_snapshot`, `get_events`, `get_fork_provenance`)
+sowie die
 Gateway-Methoden `get_context`, `submit_change_request`, `verify_replay`,
 `list_tasks`, `analyze_item_graph` und die freien, storage-freien
 Funktionen `evaluate_policy`, `simulate_changes`, `simulate_proposals`,
@@ -263,7 +264,7 @@ Bei jeder Änderung ist zu prüfen:
   der Änderung).
 - **Relevante Regressionstests** der benachbarten Funktionalität.
 - **Vollständige Suite** `python -m pytest tests/` — zuletzt verifizierter
-  Lauf: `1176 passed, 699 subtests` (Python 3.14) — soweit Umfang und
+  Lauf: `1202 passed, 712 subtests` (Python 3.14) — soweit Umfang und
   Umgebung es zulassen.
   `benchmarks/test_datasets.py` (68 Tests) ist eine separate Suite für
   Benchmark-Generatoren.

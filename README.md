@@ -198,6 +198,12 @@ Trust boundaries:
   reasons/evidence
 - Idempotent mutations keyed by `(operation, idempotency_key)` with canonical
   request hashing
+- `fork_task` — atomic, idempotent fork of a task's complete historical
+  state up to a chosen event watermark (`as_of_sequence`) into a new
+  independent task with its own event history; provenance and ID mappings
+  are stored as projections and fully verified by `verify_replay`;
+  `get_fork_provenance` reads the provenance projection (a projection read,
+  not an integrity proof)
 
 **History and reconstruction**
 
@@ -268,6 +274,10 @@ Trust boundaries:
   enforced by the idempotency probes and the core's atomic checks instead.
 - **Does not resolve conflicts automatically.** Conflicts are reported, not
   settled; there are no implicit status cascades.
+- **Fork is a point-in-time copy, not a merge or sync.** `fork_task`
+  snapshots the historical state of the source task; the source task stays
+  unchanged and the fork evolves independently. There is no back-propagation
+  of changes in either direction.
 - **Does not protect against power loss or hardware failure.** Crash safety is
   tested at process-abort level on file-backed SQLite (WAL,
   `synchronous=FULL`); OS/hardware failure semantics are out of scope.
@@ -292,7 +302,7 @@ The test suite verifies, among other things:
 - **Replay** — `verify_replay` consistency checked independently after every
   scenario.
 
-**Current regression:** `1176 passed, 699 subtests` (`pytest tests/`, Python
+**Current regression:** `1202 passed, 712 subtests` (`pytest tests/`, Python
 3.14). Crash tests cover the `ADD_ITEM` operation as the representative
 mutation path; other operations share the same transaction machinery.
 
@@ -523,7 +533,7 @@ repository root as the working directory, using an interpreter that has
 
 The implementation through Phase 10 is stable at milestone commit `62a079e`.
 
-The current regression suite reports **1176 passed tests and 699 subtests**.
+The current regression suite reports **1202 passed tests and 712 subtests**.
 
 There is no active development phase. Further changes are driven by concrete
 requirements, reproducible defects, or demonstrated limitations rather than
@@ -541,6 +551,9 @@ speculative feature expansion.
 - [Dependency Validity Analysis](docs/rsm-dependency-validity-spec.md) —
   read-only status evaluation of active direct `REQUIRES` prerequisites of
   `DECISION` items
+- [Task Forking](docs/rsm-task-forking-spec.md) — historical state fork
+  semantics, watermark reconstruction, fork events, provenance/mapping
+  projections, and integrity verification
 - [MCP Execute Integration](docs/rsm-mcp-execute-integration.md) — MCP adapter
   contract and verification notes
 - [MCP Request Contract](docs/rsm-mcp-request-contract.md) — authoritative

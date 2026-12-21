@@ -125,6 +125,56 @@ CREATE TABLE IF NOT EXISTS idempotency_records (
     PRIMARY KEY (operation, idempotency_key)
 );
 
+CREATE TABLE IF NOT EXISTS task_forks (
+    fork_task_id TEXT PRIMARY KEY,
+    source_task_id TEXT NOT NULL,
+    source_sequence INTEGER NOT NULL CHECK (source_sequence >= 1),
+    forked_at TEXT NOT NULL,
+    schema_version INTEGER NOT NULL DEFAULT 1 CHECK (schema_version = 1),
+    CHECK (fork_task_id <> source_task_id),
+    FOREIGN KEY (fork_task_id) REFERENCES tasks(task_id),
+    FOREIGN KEY (source_task_id) REFERENCES tasks(task_id),
+    FOREIGN KEY (source_task_id, source_sequence)
+        REFERENCES events(task_id, event_seq)
+);
+
+CREATE TABLE IF NOT EXISTS fork_id_map (
+    fork_task_id TEXT NOT NULL,
+    entity_type TEXT NOT NULL
+        CHECK (entity_type IN ('ITEM', 'EVIDENCE', 'RELATIONSHIP')),
+    source_entity_id TEXT NOT NULL,
+    fork_entity_id TEXT NOT NULL,
+    PRIMARY KEY (fork_task_id, entity_type, source_entity_id),
+    UNIQUE (fork_task_id, entity_type, fork_entity_id),
+    FOREIGN KEY (fork_task_id) REFERENCES task_forks(fork_task_id)
+);
+
+CREATE TABLE IF NOT EXISTS fork_link_map (
+    fork_task_id TEXT NOT NULL,
+    source_item_id TEXT NOT NULL,
+    source_evidence_id TEXT NOT NULL,
+    relation TEXT NOT NULL
+        CHECK (relation IN ('SUPPORTS', 'CONTRADICTS', 'CONTEXT')),
+    fork_item_id TEXT NOT NULL,
+    fork_evidence_id TEXT NOT NULL,
+    PRIMARY KEY (
+        fork_task_id,
+        source_item_id,
+        source_evidence_id,
+        relation
+    ),
+    UNIQUE (
+        fork_task_id,
+        fork_item_id,
+        fork_evidence_id,
+        relation
+    ),
+    FOREIGN KEY (fork_task_id)
+        REFERENCES task_forks(fork_task_id),
+    FOREIGN KEY (fork_item_id, fork_evidence_id, relation)
+        REFERENCES item_evidence(item_id, evidence_id, relation)
+);
+
 CREATE INDEX IF NOT EXISTS idx_items_task_status ON items(task_id, status);
 CREATE INDEX IF NOT EXISTS idx_evidence_task ON evidence(task_id);
 CREATE INDEX IF NOT EXISTS idx_events_task_seq ON events(task_id, event_seq);
@@ -266,10 +316,76 @@ class SQLiteStore:
                         statement = ""
                 if statement.strip():
                     self.connection.execute(statement)
+                self._validate_fork_schema(self.connection)
                 self.connection.execute("COMMIT")
         except sqlite3.Error as exc:
             self._rollback_quietly()
             raise StorageError(str(exc)) from exc
+        except Exception:
+            self._rollback_quietly()
+            raise
+
+    @staticmethod
+    def _has_unique_key(
+        connection: sqlite3.Connection, table: str, columns: list[str]
+    ) -> bool:
+        for index in connection.execute(f'PRAGMA index_list("{table}")').fetchall():
+            if not index["unique"] or index["partial"]:
+                continue
+            name = index["name"].replace('"', '""')
+            actual = [
+                info["name"]
+                for info in connection.execute(
+                    f'PRAGMA index_info("{name}")'
+                ).fetchall()
+            ]
+            if actual == columns:
+                return True
+        return False
+
+    @classmethod
+    def _validate_fork_schema(cls, connection: sqlite3.Connection) -> None:
+        if connection.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
+            raise StorageError("foreign key enforcement is not enabled")
+        if not cls._has_unique_key(
+            connection, "item_evidence", ["item_id", "evidence_id", "relation"]
+        ):
+            raise StorageError(
+                "item_evidence lacks the unique parent key required by fork_link_map"
+            )
+        expected = [
+            ("task_forks", "tasks", ["fork_task_id"], ["task_id"]),
+            ("task_forks", "tasks", ["source_task_id"], ["task_id"]),
+            ("task_forks", "events", ["source_task_id", "source_sequence"],
+             ["task_id", "event_seq"]),
+            ("fork_id_map", "task_forks", ["fork_task_id"], ["fork_task_id"]),
+            ("fork_link_map", "task_forks", ["fork_task_id"], ["fork_task_id"]),
+            ("fork_link_map", "item_evidence",
+             ["fork_item_id", "fork_evidence_id", "relation"],
+             ["item_id", "evidence_id", "relation"]),
+        ]
+        for child, parent, from_columns, to_columns in expected:
+            groups: dict[int, list[sqlite3.Row]] = {}
+            for row in connection.execute(
+                f'PRAGMA foreign_key_list("{child}")'
+            ).fetchall():
+                if row["table"] == parent:
+                    groups.setdefault(row["id"], []).append(row)
+            matched = False
+            for rows in groups.values():
+                rows.sort(key=lambda row: row["seq"])
+                if ([row["from"] for row in rows] == from_columns
+                        and [row["to"] for row in rows] == to_columns):
+                    matched = True
+                    break
+            if not matched:
+                raise StorageError(
+                    f"{child} lacks the required foreign key to {parent}"
+                )
+            if not cls._has_unique_key(connection, parent, to_columns):
+                raise StorageError(
+                    f"{parent} lacks the unique parent key required by {child}"
+                )
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
