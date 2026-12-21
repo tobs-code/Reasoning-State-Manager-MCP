@@ -29,8 +29,11 @@ from .errors import (
 from .models import (AnalysisResult, ContextEvent, ContextEvidence, ContextHistory, ContextItem,
                      ContextItemEvidence, ContextObject, ContextProvenance,
                      ContextRelationship, ContextSnapshot, ContextTask,
-                     ConflictReport, CoverageLink, CoverageReport, CoverageStatus, DependencyResult,
+                     ConflictReport, CoverageLink, CoverageReport, CoverageStatus,
+                     DecisionDependencyState, DecisionDependencyValidity, DependencyResult,
+                     DependencyValidityReport,
                      GraphAnalysisResult, HistoricalContextObject, ImpactResult, ItemStatus, ItemType,
+                     PrerequisiteAssessment,
                      RelationshipType, ReplayRecord, ReplayResult, RequirementCoverage, Snapshot,
                      TaskListPage, TransitionProposal)
 from .transitions import FINAL_REQUIRING_SUPPORT, validate_transition
@@ -640,6 +643,120 @@ class ReasoningStateManager:
             verification_item_ids=verifications,
             evaluated_at_sequence=evaluated_at_sequence,
             requirements=tuple(requirement_results),
+        )
+
+    def analyze_dependency_validity(self, *, task_id: str) -> DependencyValidityReport:
+        """Read-only Statusauswertung aktiver direkter REQUIRES-Voraussetzungen.
+
+        Untersucht alle ``DECISION``-Items eines Tasks und ausschließlich
+        aktive ``REQUIRES``-Relationships mit der Entscheidung als Source.
+        Ausgewertet wird lediglich, ob der exakte Item-Status der Voraussetzung
+        ``ACTIVE`` ist; alle anderen Status werden unverändert berichtet.
+        Keine Events, keine Idempotenz-Records, keine Mutation.
+        """
+        with self.store._read_transaction() as conn:
+            task = self._task(conn, task_id)
+            evaluated_at_sequence = task["last_event_seq"]
+            item_rows = conn.execute(
+                "SELECT item_id, item_type, status FROM items WHERE task_id = ? ORDER BY item_id",
+                (task_id,),
+            ).fetchall()
+            rows = conn.execute(
+                "SELECT * FROM relationships WHERE task_id = ? ORDER BY relationship_id",
+                (task_id,),
+            ).fetchall()
+        items: dict[str, tuple[str, ItemStatus]] = {}
+        for row in item_rows:
+            item_id = row["item_id"]
+            item_type = row["item_type"]
+            raw_status = row["status"]
+            if item_type not in _ITEM_TYPE_VALUES:
+                raise IntegrityViolation("unknown item type")
+            if raw_status not in _ITEM_STATUS_VALUES:
+                raise IntegrityViolation("unknown item status")
+            if item_id in items:
+                raise IntegrityViolation("duplicate item id")
+            items[item_id] = (item_type, ItemStatus(raw_status))
+        relationships = [self._relationship(row) for row in rows]
+        _validate_analysis_relationships(task_id, set(items), relationships)
+        active_identities: set[tuple[str, str, str]] = set()
+        for relationship in relationships:
+            if relationship["status"] != "ACTIVE":
+                continue
+            identity = (
+                relationship["source_item_id"],
+                relationship["target_item_id"],
+                relationship["relation_type"],
+            )
+            if identity in active_identities:
+                raise IntegrityViolation(
+                    "duplicate active relationship identity"
+                )
+            active_identities.add(identity)
+
+        prerequisites_by_decision: dict[str, list[PrerequisiteAssessment]] = {}
+        for relationship in relationships:
+            if (
+                relationship["status"] != "ACTIVE"
+                or relationship["relation_type"] != RelationshipType.REQUIRES.value
+            ):
+                continue
+            source_id = relationship["source_item_id"]
+            target_id = relationship["target_item_id"]
+            source_type, _source_status = items[source_id]
+            if source_type != ItemType.DECISION.value:
+                continue
+            _target_type, target_status = items[target_id]
+            finding = (
+                None
+                if target_status == ItemStatus.ACTIVE
+                else "DECISION_HAS_NON_ACTIVE_PREREQUISITE"
+            )
+            prerequisites_by_decision.setdefault(source_id, []).append(
+                PrerequisiteAssessment(
+                    relationship_id=relationship["relationship_id"],
+                    prerequisite_item_id=target_id,
+                    prerequisite_status=target_status,
+                    finding=finding,
+                )
+            )
+
+        decision_results: list[DecisionDependencyValidity] = []
+        for decision_id in sorted(items):
+            item_type, decision_status = items[decision_id]
+            if item_type != ItemType.DECISION.value:
+                continue
+            prerequisites = tuple(
+                sorted(
+                    prerequisites_by_decision.get(decision_id, ()),
+                    key=lambda assessment: (
+                        assessment.prerequisite_item_id,
+                        assessment.relationship_id,
+                    ),
+                )
+            )
+            if not prerequisites:
+                state = DecisionDependencyState.NO_ACTIVE_PREREQUISITES
+            elif all(
+                assessment.prerequisite_status == ItemStatus.ACTIVE
+                for assessment in prerequisites
+            ):
+                state = DecisionDependencyState.ALL_PREREQUISITES_ACTIVE
+            else:
+                state = DecisionDependencyState.HAS_NON_ACTIVE_PREREQUISITE
+            decision_results.append(
+                DecisionDependencyValidity(
+                    decision_item_id=decision_id,
+                    decision_status=decision_status,
+                    state=state,
+                    prerequisites=prerequisites,
+                )
+            )
+        return DependencyValidityReport(
+            task_id=task_id,
+            relation_type=RelationshipType.REQUIRES,
+            evaluated_at_sequence=evaluated_at_sequence,
+            decisions=tuple(decision_results),
         )
 
     def analyze_historical_context(self, *, context: HistoricalContextObject, item_id: str, analysis: str, max_depth: int | None = None, max_nodes: int | None = None):

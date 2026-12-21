@@ -214,6 +214,10 @@ Trust boundaries:
   relationships between explicitly supplied requirement and verification item
   IDs for an explicitly chosen relationship type; no role inference, item
   status evaluation, or transitive coverage
+- Dependency validity analysis (`analyze_dependency_validity`): read-only
+  status evaluation of direct active `REQUIRES` prerequisites of `DECISION`
+  items; exact prerequisite status is preserved, no mutation or transitive
+  analysis
 - Conflict detection (`analyze_conflicts`, `analyze_historical_conflicts`)
 - Policy evaluation (`evaluate_policy`), change/proposal simulation
   (`simulate_changes`, `simulate_proposals`)
@@ -288,7 +292,7 @@ The test suite verifies, among other things:
 - **Replay** — `verify_replay` consistency checked independently after every
   scenario.
 
-**Current regression:** `1152 passed, 691 subtests` (`pytest tests/`, Python
+**Current regression:** `1176 passed, 699 subtests` (`pytest tests/`, Python
 3.14). Crash tests cover the `ADD_ITEM` operation as the representative
 mutation path; other operations share the same transaction machinery.
 
@@ -519,7 +523,7 @@ repository root as the working directory, using an interpreter that has
 
 The implementation through Phase 10 is stable at milestone commit `62a079e`.
 
-The current regression suite reports **1152 passed tests and 691 subtests**.
+The current regression suite reports **1176 passed tests and 699 subtests**.
 
 There is no active development phase. Further changes are driven by concrete
 requirements, reproducible defects, or demonstrated limitations rather than
@@ -534,6 +538,9 @@ speculative feature expansion.
   — step-by-step implementation record, audits, and deviations
 - [Coverage Analysis](docs/rsm-coverage-analysis-spec.md) — read-only
   structural coverage semantics and Gateway request/response contract
+- [Dependency Validity Analysis](docs/rsm-dependency-validity-spec.md) —
+  read-only status evaluation of active direct `REQUIRES` prerequisites of
+  `DECISION` items
 - [MCP Execute Integration](docs/rsm-mcp-execute-integration.md) — MCP adapter
   contract and verification notes
 - [MCP Request Contract](docs/rsm-mcp-request-contract.md) — authoritative

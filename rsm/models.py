@@ -246,6 +246,43 @@ class CoverageReport(NamedTuple):
     requirements: tuple[RequirementCoverage, ...]
 
 
+class DecisionDependencyState(StrEnum):
+    NO_ACTIVE_PREREQUISITES = "NO_ACTIVE_PREREQUISITES"
+    ALL_PREREQUISITES_ACTIVE = "ALL_PREREQUISITES_ACTIVE"
+    HAS_NON_ACTIVE_PREREQUISITE = "HAS_NON_ACTIVE_PREREQUISITE"
+
+
+@dataclass(frozen=True)
+class PrerequisiteAssessment:
+    """Strukturelle Auswertung einer aktiven direkten REQUIRES-Voraussetzung."""
+    relationship_id: str
+    prerequisite_item_id: str
+    prerequisite_status: ItemStatus
+    finding: Literal["DECISION_HAS_NON_ACTIVE_PREREQUISITE"] | None
+
+
+@dataclass(frozen=True)
+class DecisionDependencyValidity:
+    """Read-only Statusauswertung einer Entscheidung und ihrer Voraussetzungen."""
+    decision_item_id: str
+    decision_status: ItemStatus
+    state: DecisionDependencyState
+    prerequisites: tuple[PrerequisiteAssessment, ...]
+
+
+class DependencyValidityReport(NamedTuple):
+    """Read-only Ergebnis der Dependency Validity Analysis.
+
+    Die Aussage beschränkt sich auf aktive direkte REQUIRES-Relationships von
+    DECISION-Items zu ihren Voraussetzungen. ``evaluated_at_sequence`` stammt
+    aus demselben Read-Snapshot wie die ausgewerteten Daten.
+    """
+    task_id: str
+    relation_type: RelationshipType
+    evaluated_at_sequence: int
+    decisions: tuple[DecisionDependencyValidity, ...]
+
+
 @dataclass(frozen=True)
 class ReplayResult:
     task_id: str
