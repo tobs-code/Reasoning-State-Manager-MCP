@@ -347,6 +347,26 @@ _REPLAY_VERIFICATION_CONTRACT_VERSIONS = {"replay_verification": 1}
 _CREATE_TASK_CORE_OPERATION = "create_task"
 _CREATE_TASK_OPERATION = "CREATE_TASK"
 
+# ForkTaskRequest-Vertrag (Gateway-eigene Operation, delegiert an
+# ``ReasoningStateManager.fork_task``): ``schema_version``/
+# ``source_task_id`` erforderlich, ``as_of_sequence``/``title``/
+# ``idempotency_key`` optional. ``idempotency_key`` hat denselben
+# deterministischen ``agent:``-Default wie ``create_task``.
+_FORK_TASK_REQUEST_FIELDS = {
+    "schema_version",
+    "source_task_id",
+    "as_of_sequence",
+    "title",
+    "idempotency_key",
+}
+_FORK_TASK_CONTRACT_VERSIONS = {
+    "fork_task_request": 1,
+    "execution": 1,
+    "error_codes": 1,
+}
+_FORK_TASK_CORE_OPERATION = "fork_task"
+_FORK_TASK_OPERATION = "FORK_TASK"
+
 _CONTEXT_NOTE = (
     "Struktur, IDs, Versionen und Status sind RSM-Projektionsdaten; NUR freie "
     "Inhaltsfelder (item.content, evidence.content, reason, provenance-Werte, "
@@ -462,6 +482,22 @@ class AgentGateway:
     def create_task(self, request: Mapping | str | bytes) -> dict[str, Any]:
         try:
             return self._create_task(request)
+        except _Reject as exc:
+            return _execute_error_document(exc.code, str(exc), exc.details)
+        except RequestTooLarge as exc:
+            return _execute_error_document("REQUEST_TOO_LARGE", str(exc))
+        except ContextTooLarge as exc:
+            return _execute_error_document("CONTEXT_TOO_LARGE", str(exc))
+        except ValidationError as exc:
+            return _execute_error_document("VALIDATION_ERROR", str(exc))
+        except Exception:
+            return _execute_error_document(
+                "INTERNAL_ERROR", "internal error", {"internal": True}
+            )
+
+    def fork_task(self, request: Mapping | str | bytes) -> dict[str, Any]:
+        try:
+            return self._fork_task(request)
         except _Reject as exc:
             return _execute_error_document(exc.code, str(exc), exc.details)
         except RequestTooLarge as exc:
@@ -1356,6 +1392,76 @@ class AgentGateway:
             doc["task_id"] = doc["result"].get("task_id")
         return doc
 
+    # ------------------------------------------------------------------
+    # fork_task — Gateway-eigene Mutation mit derselben Idempotenzklammer
+    # wie create_task; Fork-Semantik, Watermark-Auflösung und Persistenz
+    # verbleiben vollständig im Core.
+    # ------------------------------------------------------------------
+
+    def _fork_task(self, request: Mapping | str | bytes) -> dict[str, Any]:
+        document_in = self._parse_input(request)
+        req = self._validate_fork_task_request(document_in)
+        key = _resolve_fork_task_key(req)
+        core_request = ReasoningStateManager._core_request_fork_task(
+            source_task_id=req["source_task_id"],
+            as_of_sequence=req["as_of_sequence"],
+            title=req["title"],
+        )
+
+        doc = _fork_task_response()
+        doc["request_hash"] = request_hash(_canonical_fork_task_request(req))
+        doc["operation"] = _FORK_TASK_OPERATION
+        doc["idempotency_key"] = key
+
+        gate_ctx: dict[str, Any] = {"evaluated_at": None, "validation": None}
+        status, payload = self._idempotent_probe(
+            _FORK_TASK_CORE_OPERATION, key, core_request
+        )
+        if status == "REPLAY_FOUND":
+            doc["replayed"] = True
+            doc["result"] = payload.response
+            doc["executed_at_sequence"] = payload.executed_at_sequence
+        elif status == "CONFLICT":
+            doc["error"] = _execute_error_payload(
+                "IDEMPOTENCY_CONFLICT", str(payload), {}
+            )
+        elif status == "PROBE_FAILED":
+            reject = _probe_failed_reject(payload)
+            doc["error"] = _execute_error_payload(
+                reject.code, str(reject), reject.details
+            )
+        else:
+            try:
+                self._manager.fork_task(
+                    idempotency_key=key,
+                    source_task_id=req["source_task_id"],
+                    as_of_sequence=req["as_of_sequence"],
+                    title=req["title"],
+                )
+            except Exception as exc:
+                doc = self._after_core_exception(
+                    doc,
+                    _FORK_TASK_CORE_OPERATION,
+                    key,
+                    core_request,
+                    gate_ctx,
+                    exc,
+                )
+            else:
+                doc = self._post_commit_response(
+                    doc,
+                    _FORK_TASK_CORE_OPERATION,
+                    key,
+                    core_request,
+                    gate_ctx,
+                )
+        result = doc.get("result")
+        if isinstance(result, dict):
+            task = result.get("task")
+            if isinstance(task, dict):
+                doc["task_id"] = task.get("task_id")
+        return doc
+
     def _evaluate_execute_gates(
         self,
         req: dict[str, Any],
@@ -1814,6 +1920,39 @@ class AgentGateway:
             "idempotency_key": idempotency_key,
         }
 
+    def _validate_fork_task_request(self, doc: dict[str, Any]) -> dict[str, Any]:
+        _check_fields(doc, _FORK_TASK_REQUEST_FIELDS, "fork task request")
+        schema_version = _require_int(doc, "schema_version")
+        if schema_version != 1:
+            raise _Reject("UNSUPPORTED_SCHEMA_VERSION", "unsupported schema_version")
+        source_task_id = _require_id(doc, "source_task_id")
+        as_of_sequence = doc.get("as_of_sequence")
+        if as_of_sequence is not None and type(as_of_sequence) is not int:
+            raise _Reject(
+                "VALIDATION_ERROR", "as_of_sequence must be an int"
+            )
+        title = doc.get("title")
+        if title is not None and (
+            type(title) is not str or not title.strip()
+        ):
+            raise _Reject(
+                "VALIDATION_ERROR", "title must be a non-empty str"
+            )
+        idempotency_key = doc.get("idempotency_key")
+        if idempotency_key is not None and (
+            type(idempotency_key) is not str or not idempotency_key.strip()
+        ):
+            raise _Reject(
+                "VALIDATION_ERROR", "idempotency_key must be a non-empty str"
+            )
+        return {
+            "schema_version": 1,
+            "source_task_id": source_task_id,
+            "as_of_sequence": as_of_sequence,
+            "title": title,
+            "idempotency_key": idempotency_key,
+        }
+
     def _validate_change_request(self, doc: dict[str, Any]) -> dict[str, Any]:
         _check_fields(doc, _CHANGE_REQUEST_FIELDS, "change request")
         schema_version = _require_int(doc, "schema_version")
@@ -2163,6 +2302,33 @@ def _resolve_create_task_key(req: dict[str, Any]) -> str:
         {
             "domain": "rsm.phase8.idem_key.v1",
             "request_hash": request_hash(_canonical_create_task_request(req)),
+        }
+    )
+
+
+def _canonical_fork_task_request(req: dict[str, Any]) -> dict[str, Any]:
+    """Kanonische Form des ForkTaskRequest für ``request_hash``:
+    ``idempotency_key`` ist wie bei ``create_task`` nicht Teil des
+    Hashes; ``None`` bleibt erhalten (Explizit-null ≡ Default-Semantik
+    liegt im Core)."""
+    return {
+        "schema_version": req["schema_version"],
+        "source_task_id": req["source_task_id"],
+        "as_of_sequence": req["as_of_sequence"],
+        "title": req["title"],
+    }
+
+
+def _resolve_fork_task_key(req: dict[str, Any]) -> str:
+    """Expliziter Caller-Key oder deterministischer ``agent:``-Default —
+    gleicher Mechanismus wie ``_resolve_create_task_key``."""
+    explicit = req.get("idempotency_key")
+    if explicit is not None:
+        return explicit
+    return "agent:" + request_hash(
+        {
+            "domain": "rsm.phase8.idem_key.v1",
+            "request_hash": request_hash(_canonical_fork_task_request(req)),
         }
     )
 
@@ -2613,6 +2779,15 @@ def _create_task_response() -> dict[str, Any]:
     ``_execute_response``."""
     doc = _execute_response()
     doc["contract_versions"] = dict(_CREATE_TASK_CONTRACT_VERSIONS)
+    return doc
+
+
+def _fork_task_response() -> dict[str, Any]:
+    """Execute-Envelope-Form für ``fork_task`` mit eigenem
+    Contract-Versions-Set; Feldmenge und ``null``-Konvention wie
+    ``_execute_response``."""
+    doc = _execute_response()
+    doc["contract_versions"] = dict(_FORK_TASK_CONTRACT_VERSIONS)
     return doc
 
 

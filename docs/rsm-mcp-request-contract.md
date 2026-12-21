@@ -1,6 +1,6 @@
 # RSM MCP Request Contract
 
-**Authoritative wire contract for the seven MCP tools.** This document describes
+**Authoritative wire contract for the eight MCP tools.** This document describes
 exactly what an MCP client must send so that requests are accepted without
 trial-and-error probing of validation errors. It was verified against the
 implementation (`rsm/agent.py`, `rsm/core.py`, `rsm/models.py`,
@@ -436,7 +436,7 @@ structural consistency check (`APPROVED_CONSISTENT` — **not** authorization).
 
 **Availability boundary (normative):**
 
-- No MCP tool produces `ActionProposal` or `Approval` documents. The seven
+- No MCP tool produces `ActionProposal` or `Approval` documents. The eight
   tools expose validation and execution only; proposal generation and the
   approval decision live outside this interface (policy/simulation flow, or
   an external human/trusted process).
@@ -582,7 +582,7 @@ Success response:
   execution.
 - Relevant error codes: `TASK_NOT_FOUND` (unknown task),
   `INTEGRITY_VIOLATION` (any detected inconsistency), plus the generic
-  request/storage codes in §12.
+  request/storage codes in §13.
 
 ## 10. `rsm_list_tasks` — ListTasksRequest
 
@@ -670,7 +670,7 @@ Field semantics:
   `next_cursor: null`.
 - Relevant error codes: `VALIDATION_ERROR`, `UNKNOWN_FIELD`,
   `UNSUPPORTED_SCHEMA_VERSION`, `REQUEST_TOO_LARGE`, plus the generic
-  storage codes in §12. `TASK_NOT_FOUND` is **not** reachable — the tool
+  storage codes in §13. `TASK_NOT_FOUND` is **not** reachable — the tool
   never resolves a single task.
 
 ## 11. `rsm_analyze_item_graph` — AnalyzeItemGraphRequest
@@ -806,7 +806,79 @@ endpoints, inconsistent revocation fields, cross-task relationship
 rows), `STORAGE_BUSY`/`STORAGE_ERROR`, `INTERNAL_ERROR`. `CONTEXT_TOO_LARGE`
 is **not** reachable (no context document is built).
 
-## 12. Error codes (structured, inside the response — not transport errors)
+## 12. `rsm_fork_task` — ForkTaskRequest
+
+Creates a new, independent task forked from the complete reconstructed state
+of an existing source task. This is a persistent mutation — not a
+ChangeRequest operation and not a read.
+
+| Field | Required | Type | Constraints | Description |
+|---|---|---|---|---|
+| `schema_version` | yes | int | must be `1` | Contract version |
+| `source_task_id` | yes | str | non-empty | Task to fork |
+| `as_of_sequence` | no | int | `>= 1` event watermark of the source task | Point-in-time fork basis |
+| `title` | no | str | non-empty after strip | Title override for the fork |
+| `idempotency_key` | no | str | non-empty | Replay key; see §8 |
+
+No other fields are allowed.
+
+```json
+{"schema_version": 1, "source_task_id": "<task_id>", "as_of_sequence": 12, "title": "Fork: investigation", "idempotency_key": "fork-001"}
+```
+
+Semantics:
+
+- The fork is initialized from the **complete reconstructed state** of the
+  source task at the requested watermark — all items, evidence, evidence
+  links and relationships are copied under fresh identities, preserving
+  their historical `status`, `version`, timestamps and content. Symmetric
+  relationship endpoints are re-canonicalized under the new IDs.
+- `as_of_sequence` omitted (`null` ≡ omitted) forks the source task's
+  **current** state. An explicit value reconstructs the source state as of
+  that event sequence; it must be a committed event sequence of the source
+  task, otherwise `VALIDATION_ERROR`. The watermark is resolved inside the
+  core transaction — a source task that keeps evolving cannot invalidate an
+  already committed fork.
+- `title` omitted → the fork inherits the source task's title. An explicit
+  `title` replaces it.
+- The source task is **never modified** by forking. There is no automatic
+  synchronization or merge between source and fork; both evolve
+  independently. Provenance (`result.fork`) points to the immediate source
+  task and the resolved source watermark only, and a fork can itself be
+  forked again (its own provenance then points at the intermediate fork).
+- The fork is fully replayable: `rsm_verify_replay` on the fork task id
+  verifies its event log and fork projections like any other task.
+
+Response: an execute envelope (`executed`, `replayed`, `result`,
+`executed_at_sequence`, `request_hash`, `operation: "FORK_TASK"`,
+`idempotency_key`, `validation`, `error`) plus `task_id` set to the **new
+fork's** task id. `result` contains:
+
+- `task` — the fork's task row (`task_id`, `title`, `status`,
+  `created_at`, `updated_at`, `last_event_seq`).
+- `fork` — provenance: `fork_task_id`, `source_task_id`,
+  `source_sequence` (the resolved watermark), `forked_at`.
+- `id_map` — `items`, `evidence`, `relationships`: source entity ID →
+  fork entity ID mappings.
+
+Idempotency: scope is `(fork_task, idempotency_key)` per §8. A repeated
+request with the same key and identical canonical content replays the
+stored result (`replayed=true`, `executed=false`) — including the original
+`id_map`, which is **not** recomputed. A different request under the same
+key is rejected with `IDEMPOTENCY_CONFLICT`. Without an explicit key a
+deterministic `agent:`-derived key is used, so retrying the identical
+request is safe. Two identical keyless requests therefore yield a single
+fork — no second independent fork is created. Use distinct explicit
+idempotency keys to create intentionally independent forks with identical
+parameters. `executed_at_sequence` is the fork's last event sequence.
+
+Relevant error codes: `VALIDATION_ERROR` (malformed fields, bad watermark),
+`UNKNOWN_FIELD`, `UNSUPPORTED_SCHEMA_VERSION`, `TASK_NOT_FOUND` (unknown
+`source_task_id`), `IDEMPOTENCY_CONFLICT`, `COMMIT_OUTCOME_UNKNOWN`,
+`POST_COMMIT_RESULT_UNAVAILABLE`, `INTEGRITY_VIOLATION`, `STORAGE_BUSY`,
+`STORAGE_ERROR`, `INTERNAL_ERROR` — see §13.
+
+## 13. Error codes (structured, inside the response — not transport errors)
 
 | Code | Meaning |
 |---|---|

@@ -250,9 +250,9 @@ Trust boundaries:
 - `AgentGateway.execute_change_request` — idempotent execution envelope with
   replay probes, stale-context detection, and explicit handling of unknown
   commit outcomes
-- MCP server over stdio exposing exactly seven tools:
-  `rsm_create_task`, `rsm_get_context`, `rsm_verify_replay`,
-  `rsm_list_tasks`, `rsm_analyze_item_graph`,
+- MCP server over stdio exposing exactly eight tools:
+  `rsm_create_task`, `rsm_fork_task`, `rsm_get_context`,
+  `rsm_verify_replay`, `rsm_list_tasks`, `rsm_analyze_item_graph`,
   `rsm_submit_change_request`,
   `rsm_execute_change_request`, plus one read-only resource containing the
   complete request contract at `rsm://docs/request-contract/v1`
@@ -302,7 +302,7 @@ The test suite verifies, among other things:
 - **Replay** — `verify_replay` consistency checked independently after every
   scenario.
 
-**Current regression:** `1202 passed, 712 subtests` (`pytest tests/`, Python
+**Current regression:** `1229 passed, 749 subtests` (`pytest tests/`, Python
 3.14). Crash tests cover the `ADD_ITEM` operation as the representative
 mutation path; other operations share the same transaction machinery.
 
@@ -379,8 +379,8 @@ mutate state.
 python -m rsm.mcp_server --db state.sqlite
 ```
 
-The server exposes exactly seven tools — `rsm_create_task`,
-`rsm_get_context`, `rsm_verify_replay`, `rsm_list_tasks`,
+The server exposes exactly eight tools — `rsm_create_task`,
+`rsm_fork_task`, `rsm_get_context`, `rsm_verify_replay`, `rsm_list_tasks`,
 `rsm_analyze_item_graph`, `rsm_submit_change_request`,
 `rsm_execute_change_request` — all delegating to
 one shared `AgentGateway`. It also exposes the complete request contract as
@@ -447,7 +447,7 @@ workspace root. Create that file inside the RSM checkout:
 
 After saving the file, VS Code detects the new server and asks for trust.
 Start or restart it via the **MCP: List Servers** command (Command Palette);
-once running, the seven tools are offered to Copilot Chat like any other MCP
+once running, the eight tools are offered to Copilot Chat like any other MCP
 tool.
 
 Newer VS Code versions also offer a Copilot-native format (`mcpServers` in
@@ -459,6 +459,7 @@ shown here remains supported.
 | Tool | Purpose | Mutates state? |
 |---|---|---|
 | `rsm_create_task` | Creates a new task container (`schema_version`, `title`, optional `idempotency_key`). Returns the `task_id` needed for all subsequent calls; creates no items, evidence or relationships | Yes |
+| `rsm_fork_task` | Forks an existing task (`schema_version`, `source_task_id`, optional `as_of_sequence` watermark, `title` override, `idempotency_key`) into a new independent task copied from the reconstructed source state; the source task stays unchanged and no synchronization or merge occurs | Yes |
 | `rsm_get_context` | Returns the structured task state (current or historical point-in-time) with sequence watermarks that can serve as `based_on` in change requests | No — read-only |
 | `rsm_verify_replay` | Reconstructs the task state from its event log and compares it with the stored projection, reporting `consistent` or `INTEGRITY_VIOLATION` | No — read-only |
 | `rsm_list_tasks` | Lists tasks for discovery in deterministic `(created_at, task_id)` order with keyset pagination (`limit`, `cursor`, `has_more`, `next_cursor`). Returns discovery fields only | No — read-only |
@@ -533,7 +534,7 @@ repository root as the working directory, using an interpreter that has
 
 The implementation through Phase 10 is stable at milestone commit `62a079e`.
 
-The current regression suite reports **1202 passed tests and 712 subtests**.
+The current regression suite reports **1229 passed tests and 749 subtests**.
 
 There is no active development phase. Further changes are driven by concrete
 requirements, reproducible defects, or demonstrated limitations rather than
@@ -557,7 +558,7 @@ speculative feature expansion.
 - [MCP Execute Integration](docs/rsm-mcp-execute-integration.md) — MCP adapter
   contract and verification notes
 - [MCP Request Contract](docs/rsm-mcp-request-contract.md) — authoritative
-  request schemas and JSON examples for all seven MCP tools
+  request schemas and JSON examples for all eight MCP tools
 - `AGENTS.MD` — binding architecture principles and working rules for
   contributors/agents
 - `docs/rsm-phase-*-draft.md`, `docs/rsm-phase-*-final.md` — historical phase

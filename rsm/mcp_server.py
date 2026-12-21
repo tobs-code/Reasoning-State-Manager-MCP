@@ -74,7 +74,7 @@ def build_server(
         name="rsm-request-contract",
         title="RSM MCP Request Contract",
         description=(
-            "Complete request and response contract for the seven RSM MCP "
+            "Complete request and response contract for the eight RSM MCP "
             "tools, including request schemas, JSON examples, idempotency, "
             "submit/execute semantics, and error codes."
         ),
@@ -117,6 +117,54 @@ def build_server(
         not constitute approval or authorization.
         """
         return gateway.create_task(request)
+
+    @server.tool()
+    def rsm_fork_task(request: str) -> dict:
+        """Forks an existing RSM task into a new, independent task.
+
+        `request` is a JSON-serialized ForkTaskRequest document — a
+        single JSON object with `schema_version` (must be 1),
+        `source_task_id` (non-empty string), and optional
+        `as_of_sequence` (integer watermark), `title` (non-empty
+        override) and `idempotency_key`; duplicate keys, NaN/Infinity,
+        and non-object roots are rejected.
+
+        A fork creates a NEW task initialized from the complete
+        reconstructed state of the source task at a specific event
+        watermark: all items, evidence, evidence links and relationships
+        are copied with fresh identities, preserving their historical
+        status and version values and timestamps. Without an explicit
+        `as_of_sequence` the source task's current state is used; an
+        explicit value reconstructs the source state as of that event
+        sequence. The source task remains completely unchanged — there
+        is no automatic synchronization or merge between source and
+        fork. Provenance points to the immediate source task only, and
+        a fork can itself be forked again.
+
+        This is a persistent mutation committed atomically with the
+        idempotency record. Idempotency scope is
+        `(fork_task, idempotency_key)`; without an explicit key a
+        deterministic `agent:`-derived key is used, so a retry of the
+        same logical request replays the stored result instead of
+        creating a second fork; the same key with a different
+        normalized request is rejected with IDEMPOTENCY_CONFLICT.
+        Concurrent identical requests are not coalesced.
+
+        The response is an execution envelope: `executed`, `replayed`,
+        `result`, `executed_at_sequence`, `request_hash`, `operation`
+        ("FORK_TASK"), `task_id` (the new fork's id), `idempotency_key`,
+        `validation`, and `error`. `result` contains `task` (the fork's
+        task identity), `fork` (provenance: source task, source
+        watermark, fork timestamp) and `id_map` (source-to-fork entity
+        ID mapping). This tool grants no additional authorization or
+        authentication; all validation happens in the gateway and core.
+
+        The complete request and response contract is available as the
+        read-only MCP resource `rsm://docs/request-contract/v1`. Read it
+        before constructing unfamiliar requests. Reading the resource does
+        not constitute approval or authorization.
+        """
+        return gateway.fork_task(request)
 
     @server.tool()
     def rsm_get_context(request: str) -> dict:

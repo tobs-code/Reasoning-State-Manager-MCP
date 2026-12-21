@@ -124,7 +124,7 @@ class MCPServerTests(unittest.TestCase):
 
     # -- tests -----------------------------------------------------------
 
-    def test_tool_inventory_exactly_seven(self):
+    def test_tool_inventory_exactly_eight(self):
         tools = asyncio.run(self.server.list_tools())
         self.assertEqual(
             sorted(t.name for t in tools),
@@ -132,6 +132,7 @@ class MCPServerTests(unittest.TestCase):
                 "rsm_analyze_item_graph",
                 "rsm_create_task",
                 "rsm_execute_change_request",
+                "rsm_fork_task",
                 "rsm_get_context",
                 "rsm_list_tasks",
                 "rsm_submit_change_request",
@@ -163,6 +164,7 @@ class MCPServerTests(unittest.TestCase):
             {
                 "rsm_analyze_item_graph",
                 "rsm_create_task",
+                "rsm_fork_task",
                 "rsm_get_context",
                 "rsm_list_tasks",
                 "rsm_verify_replay",
@@ -266,6 +268,24 @@ class MCPServerTests(unittest.TestCase):
         self.assertIn("does not mean the mutation", exe)
         self.assertIn("linearizab", exe)
 
+        frk = " ".join(tools["rsm_fork_task"].description.lower().split())
+        self.assertIn("new, independent task", frk)
+        self.assertIn("reconstructed state", frk)
+        self.assertIn("as_of_sequence", frk)
+        self.assertIn("watermark", frk)
+        self.assertIn("historical", frk)
+        self.assertIn("source task remains completely unchanged", frk)
+        self.assertIn("no automatic", frk)
+        self.assertIn("synchronization or merge", frk)
+        self.assertIn("immediate source task", frk)
+        self.assertIn("can itself be forked", frk)
+        self.assertIn("idempotency", frk)
+        self.assertIn("idempotency_conflict", frk)
+        self.assertIn("fork_task", frk)  # Idempotenz-Scope
+        self.assertIn("operation", frk)
+        self.assertIn("task_id", frk)
+        self.assertIn("no additional authorization", frk)
+
     def test_request_contract_resource_is_static_and_read_only(self):
         before = self._persistent_state()
         resources = asyncio.run(self.server.list_resources())
@@ -295,6 +315,7 @@ class MCPServerTests(unittest.TestCase):
             "CHANGE_RELATIONSHIP",
             "REVOKE_RELATIONSHIP",
             "TRANSITION_ITEM",
+            "ForkTaskRequest",
             "Submit vs. Execute",
             "Idempotency",
             "Error codes",
@@ -353,6 +374,7 @@ class MCPServerTests(unittest.TestCase):
         for tool_name, method in (
             ("rsm_analyze_item_graph", "analyze_item_graph"),
             ("rsm_create_task", "create_task"),
+            ("rsm_fork_task", "fork_task"),
             ("rsm_get_context", "get_context"),
             ("rsm_verify_replay", "verify_replay"),
             ("rsm_list_tasks", "list_tasks"),
@@ -481,6 +503,7 @@ class MCPServerTests(unittest.TestCase):
         tool_names = {
             "rsm_analyze_item_graph",
             "rsm_create_task",
+            "rsm_fork_task",
             "rsm_get_context",
             "rsm_verify_replay",
             "rsm_list_tasks",
@@ -512,6 +535,7 @@ class MCPServerTests(unittest.TestCase):
             expected = {
                 "rsm_analyze_item_graph": "analyze_item_graph",
                 "rsm_create_task": "create_task",
+                "rsm_fork_task": "fork_task",
                 "rsm_get_context": "get_context",
                 "rsm_verify_replay": "verify_replay",
                 "rsm_list_tasks": "list_tasks",
@@ -1168,10 +1192,186 @@ class MCPServerTests(unittest.TestCase):
         self.assertEqual(ctx["task"]["title"], "MCP Task")
         self.assertEqual(ctx["snapshot_sequence"], 1)
 
+    # -- rsm_fork_task -----------------------------------------------------
+
+    def _fork_doc(self, key: str | None = None, **overrides) -> dict:
+        doc = {"schema_version": 1, "source_task_id": self.task_id}
+        if key is not None:
+            doc["idempotency_key"] = key
+        doc.update(overrides)
+        return doc
+
+    def test_fork_task_schema_has_single_request_argument(self):
+        tools = asyncio.run(self.server.list_tools())
+        tool = next(t for t in tools if t.name == "rsm_fork_task")
+        schema = tool.inputSchema
+        self.assertEqual(schema["type"], "object")
+        self.assertEqual(schema.get("required"), ["request"])
+        self.assertEqual(set(schema["properties"]), {"request"})
+        self.assertEqual(schema["properties"]["request"]["type"], "string")
+
+    def test_fork_task_success_returns_complete_envelope(self):
+        item = self.rsm.add_item(
+            idempotency_key="fork-src-item",
+            task_id=self.task_id,
+            item_type="FACT",
+            content="fork me",
+        )
+        result = self._call(
+            "rsm_fork_task",
+            {"request": json.dumps(self._fork_doc(key="fork-ok"))},
+        )
+        for field in (
+            "schema_version", "contract_versions", "validation_id",
+            "request_hash", "operation", "task_id", "executed",
+            "replayed", "idempotency_key", "evaluated_at_sequence",
+            "executed_at_sequence", "result", "validation", "error",
+        ):
+            self.assertIn(field, result)
+        self.assertEqual(result["operation"], "FORK_TASK")
+        self.assertEqual(result["idempotency_key"], "fork-ok")
+        self.assertTrue(result["executed"])
+        self.assertFalse(result["replayed"])
+        self.assertIsNone(result["error"])
+        fork = result["result"]
+        self.assertEqual(
+            set(fork), {"task", "fork", "id_map"}
+        )
+        fork_task_id = fork["fork"]["fork_task_id"]
+        self.assertEqual(result["task_id"], fork_task_id)
+        self.assertNotEqual(fork_task_id, self.task_id)
+        self.assertEqual(fork["fork"]["source_task_id"], self.task_id)
+        self.assertEqual(
+            set(fork["id_map"]["items"]), {item["item_id"]}
+        )
+        # Fork ist eigenständig nutzbar und replay-konsistent.
+        self.assertTrue(
+            self.rsm.verify_replay(task_id=fork_task_id).consistent
+        )
+        ctx = self._call(
+            "rsm_get_context",
+            {
+                "request": json.dumps(
+                    {
+                        "schema_version": 1,
+                        "kind": "CURRENT",
+                        "task_id": fork_task_id,
+                    }
+                )
+            },
+        )
+        self.assertEqual(len(ctx["items"]), 1)
+        self.assertEqual(ctx["items"][0]["content"], "fork me")
+
+    def test_fork_task_result_identical_to_gateway(self):
+        doc = self._fork_doc(key="fork-parity")
+        # Mutation mit identischem Key/Request: erster Aufruf executed,
+        # alle weiteren sind Replay — Envelope-Vergleich auf Replay-Pfad.
+        self.gw.fork_task(json.dumps(doc))
+        direct = self.gw.fork_task(json.dumps(doc))
+        via_mcp = self._call(
+            "rsm_fork_task", {"request": json.dumps(doc)}
+        )
+        self.assertTrue(direct["replayed"])
+        self.assertEqual(via_mcp, direct)
+
+    def test_fork_task_replay_and_conflict_via_mcp(self):
+        doc = self._fork_doc(key="fork-idem")
+        raw = json.dumps(doc)
+        first = self._call("rsm_fork_task", {"request": raw})
+        second = self._call("rsm_fork_task", {"request": raw})
+        self.assertTrue(first["executed"])
+        self.assertFalse(second["executed"])
+        self.assertTrue(second["replayed"])
+        self.assertEqual(second["result"], first["result"])
+
+        conflict = self._call(
+            "rsm_fork_task",
+            {
+                "request": json.dumps(
+                    self._fork_doc(key="fork-idem", title="Other")
+                )
+            },
+        )
+        self.assertFalse(conflict["executed"])
+        self.assertEqual(conflict["error"]["code"], "IDEMPOTENCY_CONFLICT")
+
+    def test_fork_task_invalid_json_and_fields(self):
+        for raw in ("{broken", "[1,2]", '"text"', "123"):
+            result = self._call("rsm_fork_task", {"request": raw})
+            self.assertIn("error", result, raw)
+            self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+        for doc in (
+            {"schema_version": 1},
+            {"schema_version": 2, "source_task_id": self.task_id},
+            {"schema_version": 1, "source_task_id": ""},
+            {
+                "schema_version": 1,
+                "source_task_id": self.task_id,
+                "as_of_sequence": "x",
+            },
+            {
+                "schema_version": 1,
+                "source_task_id": self.task_id,
+                "title": "",
+            },
+            {
+                "schema_version": 1,
+                "source_task_id": self.task_id,
+                "unknown": 1,
+            },
+        ):
+            with self.subTest(doc=doc):
+                result = self._call(
+                    "rsm_fork_task", {"request": json.dumps(doc)}
+                )
+                self.assertFalse(result["executed"])
+                self.assertIsNotNone(result["error"])
+        self.assertEqual(
+            self.store.connection.execute(
+                "SELECT COUNT(*) c FROM task_forks"
+            ).fetchone()["c"],
+            0,
+        )
+
+    def test_fork_task_gateway_error_wrapped_in_envelope(self):
+        # Unbekannte Quell-Task → TASK_NOT_FOUND als strukturierte
+        # Gateway-Fehlerhülle, kein Transportfehler.
+        result = self._call(
+            "rsm_fork_task",
+            {
+                "request": json.dumps(
+                    self._fork_doc(key="fork-missing", source_task_id="nope")
+                )
+            },
+        )
+        self.assertFalse(result["executed"])
+        self.assertEqual(result["error"]["code"], "TASK_NOT_FOUND")
+        self.assertIsNone(result["result"])
+        self.assertIsNone(result["task_id"])
+
+    def test_fork_task_passes_request_verbatim(self):
+        raw = json.dumps(self._fork_doc(key="fork-verbatim"))
+        captured = {}
+        real = AgentGateway.fork_task
+
+        def spy(gateway_self, request):
+            out = real(gateway_self, request)
+            captured["request"] = request
+            captured["response"] = out
+            return out
+
+        with patch.object(AgentGateway, "fork_task", spy):
+            result = self._call("rsm_fork_task", {"request": raw})
+        self.assertEqual(captured["request"], raw)
+        self.assertEqual(result, captured["response"])
+        self.assertTrue(result["executed"])
+
     def test_all_tools_share_single_gateway_instance(self):
         names = [
             "rsm_analyze_item_graph",
             "rsm_create_task",
+            "rsm_fork_task",
             "rsm_get_context",
             "rsm_verify_replay",
             "rsm_list_tasks",
@@ -1357,6 +1557,7 @@ class MCPStdioIntegrationTests(unittest.TestCase):
                     "rsm_analyze_item_graph",
                     "rsm_create_task",
                     "rsm_execute_change_request",
+                    "rsm_fork_task",
                     "rsm_get_context",
                     "rsm_list_tasks",
                     "rsm_submit_change_request",
@@ -1422,6 +1623,7 @@ class MCPStdioIntegrationTests(unittest.TestCase):
                     "rsm_analyze_item_graph",
                     "rsm_create_task",
                     "rsm_execute_change_request",
+                    "rsm_fork_task",
                     "rsm_get_context",
                     "rsm_list_tasks",
                     "rsm_submit_change_request",
