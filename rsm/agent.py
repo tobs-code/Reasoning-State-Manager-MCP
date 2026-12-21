@@ -57,6 +57,7 @@ from rsm.models import (
     Approval,
     ContextEvent,
     ContextObject,
+    CoverageStatus,
     HistoricalContextObject,
     ItemStatus,
     ItemType,
@@ -304,6 +305,18 @@ _ANALYZE_ITEM_GRAPH_MAX_NODES_DEFAULT = 500
 _ANALYZE_ITEM_GRAPH_MAX_NODES_MAX = 1000
 _ITEM_GRAPH_ANALYSIS_CONTRACT_VERSIONS = {"item_graph_analysis": 1}
 
+# AnalyzeCoverageRequest (docs/rsm-coverage-analysis-spec.md): read-only
+# strukturelle Coverage-Analyse. Rollen und Relationship-Typ sind explizit;
+# es gibt keinen Default für relation_type.
+_ANALYZE_COVERAGE_REQUEST_FIELDS = {
+    "schema_version",
+    "task_id",
+    "requirement_item_ids",
+    "verification_item_ids",
+    "relation_type",
+}
+_COVERAGE_ANALYSIS_CONTRACT_VERSIONS = {"coverage_analysis": 1}
+
 _VALIDATION_CONTRACT_VERSIONS = {
     "context_document": 1,
     "change_request": 1,
@@ -497,6 +510,22 @@ class AgentGateway:
     def analyze_item_graph(self, request: Mapping | str | bytes) -> dict[str, Any]:
         try:
             return self._analyze_item_graph(request)
+        except _Reject as exc:
+            return _error_document(exc.code, str(exc), exc.details)
+        except RequestTooLarge as exc:
+            return _error_document("REQUEST_TOO_LARGE", str(exc))
+        except ContextTooLarge as exc:
+            return _error_document("CONTEXT_TOO_LARGE", str(exc))
+        except ValidationError as exc:
+            return _error_document("VALIDATION_ERROR", str(exc))
+        except Exception:
+            return _error_document(
+                "INTERNAL_ERROR", "internal error", {"internal": True}
+            )
+
+    def analyze_coverage(self, request: Mapping | str | bytes) -> dict[str, Any]:
+        try:
+            return self._analyze_coverage(request)
         except _Reject as exc:
             return _error_document(exc.code, str(exc), exc.details)
         except RequestTooLarge as exc:
@@ -958,6 +987,118 @@ class AgentGateway:
                 "scope and retry",
                 "Each reachable item carries one canonical shortest "
                 "witness path, not all possible paths",
+            ],
+        }
+
+    # ------------------------------------------------------------------
+    # analyze_coverage (rein lesend)
+    # ------------------------------------------------------------------
+
+    def _analyze_coverage(self, request: Mapping | str | bytes) -> dict[str, Any]:
+        document_in = self._parse_input(request)
+        req = self._validate_analyze_coverage_request(document_in)
+        try:
+            report = self._manager.analyze_coverage(
+                task_id=req["task_id"],
+                requirement_ids=req["requirement_item_ids"],
+                verification_ids=req["verification_item_ids"],
+                relation_type=req["relation_type"],
+            )
+        except ItemNotFound as exc:
+            raise _Reject(
+                "ITEM_NOT_FOUND", str(exc) or "item not found"
+            ) from exc
+        except Exception as exc:
+            raise _map_storage_error(exc) from exc
+        return self._coverage_analysis_document(req, report)
+
+    def _validate_analyze_coverage_request(
+        self, doc: dict[str, Any]
+    ) -> dict[str, Any]:
+        _check_fields(
+            doc, _ANALYZE_COVERAGE_REQUEST_FIELDS, "analyze_coverage request"
+        )
+        schema_version = _require_int(doc, "schema_version")
+        if schema_version != 1:
+            raise _Reject(
+                "UNSUPPORTED_SCHEMA_VERSION", "unsupported schema_version"
+            )
+        task_id = _require_id(doc, "task_id")
+        requirement_ids = _require_id_list(doc, "requirement_item_ids")
+        verification_ids = _require_id_list(doc, "verification_item_ids")
+        if set(requirement_ids) & set(verification_ids):
+            raise _Reject(
+                "VALIDATION_ERROR",
+                "requirement_item_ids and verification_item_ids must be disjoint",
+            )
+        relation_type = _require_str(doc, "relation_type")
+        if relation_type not in RelationshipType._value2member_map_:
+            raise _Reject("VALIDATION_ERROR", "invalid relation_type")
+        return {
+            "task_id": task_id,
+            "requirement_item_ids": requirement_ids,
+            "verification_item_ids": verification_ids,
+            "relation_type": relation_type,
+        }
+
+    def _coverage_analysis_document(
+        self, req: dict[str, Any], report: Any
+    ) -> dict[str, Any]:
+        requirements = []
+        covered_count = 0
+        for entry in report.requirements:
+            links = [
+                {
+                    "relationship_id": link.relationship_id,
+                    "verification_item_id": link.verification_item_id,
+                    "source_item_id": link.source_item_id,
+                    "target_item_id": link.target_item_id,
+                }
+                for link in entry.links
+            ]
+            if entry.status == CoverageStatus.COVERED:
+                covered_count += 1
+            requirements.append(
+                {
+                    "requirement_item_id": entry.requirement_item_id,
+                    "status": entry.status.value,
+                    "links": links,
+                }
+            )
+        return {
+            "schema_version": 1,
+            "kind": "COVERAGE_ANALYSIS",
+            "task_id": req["task_id"],
+            "relation_type": report.relation_type,
+            "verification_item_ids": list(report.verification_item_ids),
+            "evaluated_at_sequence": report.evaluated_at_sequence,
+            "requirements": requirements,
+            "covered_count": covered_count,
+            "uncovered_count": len(requirements) - covered_count,
+            "consistency": "single_read_snapshot",
+            "contract_versions": dict(_COVERAGE_ANALYSIS_CONTRACT_VERSIONS),
+            "trust": {
+                "state_origin": "RSM_PROJECTION",
+                "content_trust": "NO_AGENT_CONTENT",
+                "note": (
+                    "results contain RSM projection identifiers, selected "
+                    "relation_type and structural status only — no item "
+                    "content, evidence, metadata, or agent-supplied text"
+                ),
+            },
+            "limitations": [
+                "Coverage is limited to the explicitly supplied "
+                "requirement_item_ids, verification_item_ids and "
+                "relation_type; UNCOVERED makes no claim about unselected "
+                "items or other relationship types",
+                "Only ACTIVE relationships count; REVOKED relationships are "
+                "invisible to this analysis",
+                "Relationship direction is ignored for coverage assignment; "
+                "source_item_id and target_item_id are reported verbatim",
+                "COVERED is structural only — it does not assert test "
+                "success, requirement fulfillment, verification quality, "
+                "truth, or any item-status interpretation",
+                "No transitive coverage is derived",
             ],
         }
 
@@ -1802,6 +1943,29 @@ def _require_id(doc: Mapping[str, Any], key: str) -> str:
     if not value:
         raise _Reject("VALIDATION_ERROR", f"{key} must be a non-empty str")
     return value
+
+
+def _require_id_list(doc: Mapping[str, Any], key: str) -> list[str]:
+    value = doc.get(key)
+    if type(value) is not list:
+        raise _Reject(
+            "VALIDATION_ERROR", f"{key} must be a list of non-empty strs"
+        )
+    if not value:
+        raise _Reject("VALIDATION_ERROR", f"{key} must not be empty")
+    ids: list[str] = []
+    for item in value:
+        if type(item) is not str or not item:
+            raise _Reject(
+                "VALIDATION_ERROR",
+                f"{key} must contain non-empty strs",
+            )
+        ids.append(item)
+    if len(set(ids)) != len(ids):
+        raise _Reject(
+            "VALIDATION_ERROR", f"{key} must not contain duplicates"
+        )
+    return ids
 
 
 def _opt_str(fields: dict[str, Any], key: str) -> str | None:

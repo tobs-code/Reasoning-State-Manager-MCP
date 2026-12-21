@@ -4074,5 +4074,498 @@ class AnalyzeItemGraphGatewayTests(AgentGatewayBase):
                 self.assertEqual(result["item_id"], a["item_id"])
 
 
+class AnalyzeCoverageGatewayTests(AgentGatewayBase):
+    """Gateway-Pfad für die read-only strukturelle Coverage-Analyse
+    (docs/rsm-coverage-analysis-spec.md)."""
+
+    def _coverage_request(
+        self,
+        requirement_ids: list,
+        verification_ids: list,
+        relation_type="DEPENDS_ON",
+        **overrides,
+    ) -> dict:
+        doc = {
+            "schema_version": 1,
+            "task_id": self.task_id,
+            "requirement_item_ids": requirement_ids,
+            "verification_item_ids": verification_ids,
+            "relation_type": relation_type,
+        }
+        doc.update(overrides)
+        return doc
+
+    def _relationship(
+        self,
+        source: dict,
+        target: dict,
+        key: str,
+        relation_type: str = "DEPENDS_ON",
+    ) -> dict:
+        return self.rsm.create_relationship(
+            idempotency_key=key,
+            source_item_id=source["item_id"],
+            target_item_id=target["item_id"],
+            relation_type=relation_type,
+            reason="rel",
+            actor="agent-1",
+        )
+
+    def _state_dump(self) -> dict:
+        dump = {}
+        for table in (
+            "tasks", "items", "evidence", "item_evidence",
+            "relationships", "events", "idempotency_records",
+        ):
+            rows = self.store.connection.execute(
+                f"SELECT * FROM {table} ORDER BY 1, 2"
+            ).fetchall()
+            dump[table] = [tuple(row) for row in rows]
+        return dump
+
+    def _watermark(self) -> int:
+        return self.rsm.get_snapshot(self.task_id).task["last_event_seq"]
+
+    # -- success paths ----------------------------------------------------
+
+    def test_happy_path_response_contract(self):
+        req = self._item("req")
+        ver = self._item("ver")
+        # Reversed directed orientation must still be reported verbatim.
+        rel = self._relationship(ver, req, "rel")
+        result = self.gw.analyze_coverage(
+            self._coverage_request([req["item_id"]], [ver["item_id"]])
+        )
+
+        self.assertEqual(result["schema_version"], 1)
+        self.assertEqual(result["kind"], "COVERAGE_ANALYSIS")
+        self.assertEqual(result["task_id"], self.task_id)
+        self.assertEqual(result["relation_type"], "DEPENDS_ON")
+        self.assertEqual(result["verification_item_ids"], [ver["item_id"]])
+        self.assertEqual(
+            result["evaluated_at_sequence"], self._watermark()
+        )
+        self.assertEqual(result["covered_count"], 1)
+        self.assertEqual(result["uncovered_count"], 0)
+        self.assertEqual(len(result["requirements"]), 1)
+        row = result["requirements"][0]
+        self.assertEqual(
+            set(row), {"requirement_item_id", "status", "links"}
+        )
+        self.assertEqual(row["requirement_item_id"], req["item_id"])
+        self.assertEqual(row["status"], "COVERED")
+        self.assertEqual(len(row["links"]), 1)
+        link = row["links"][0]
+        self.assertEqual(
+            set(link),
+            {
+                "relationship_id", "verification_item_id",
+                "source_item_id", "target_item_id",
+            },
+        )
+        self.assertEqual(link["relationship_id"], rel["relationship_id"])
+        self.assertEqual(link["verification_item_id"], ver["item_id"])
+        self.assertEqual(link["source_item_id"], ver["item_id"])
+        self.assertEqual(link["target_item_id"], req["item_id"])
+        self.assertEqual(result["consistency"], "single_read_snapshot")
+        self.assertEqual(
+            result["contract_versions"], {"coverage_analysis": 1}
+        )
+        self.assertEqual(result["trust"]["state_origin"], "RSM_PROJECTION")
+        self.assertEqual(
+            result["trust"]["content_trust"], "NO_AGENT_CONTENT"
+        )
+        self.assertNotIn("untrusted_scope", result["trust"])
+        self.assertTrue(result["limitations"])
+        self.assertNotIn("ok", result)
+        self.assertNotIn("error", result)
+
+    def test_uncovered_and_multiple_requirements_sorted_with_counts(self):
+        req_a = self._item("req-a")
+        req_b = self._item("req-b")
+        ver = self._item("ver")
+        self._relationship(req_b, ver, "rel")
+
+        result = self.gw.analyze_coverage(
+            self._coverage_request(
+                [req_a["item_id"], req_b["item_id"]],
+                [ver["item_id"]],
+            )
+        )
+
+        self.assertEqual(result["covered_count"], 1)
+        self.assertEqual(result["uncovered_count"], 1)
+        rows = result["requirements"]
+        self.assertEqual(
+            [row["requirement_item_id"] for row in rows],
+            sorted((req_a["item_id"], req_b["item_id"])),
+        )
+        by_id = {row["requirement_item_id"]: row for row in rows}
+        self.assertEqual(by_id[req_a["item_id"]]["status"], "UNCOVERED")
+        self.assertEqual(by_id[req_a["item_id"]]["links"], [])
+        self.assertEqual(by_id[req_b["item_id"]]["status"], "COVERED")
+        self.assertEqual(len(by_id[req_b["item_id"]]["links"]), 1)
+
+    def test_revoked_link_and_other_type_are_not_coverage(self):
+        req = self._item("req")
+        ver = self._item("ver")
+        revoked = self._relationship(req, ver, "rel-revoked")
+        self.rsm.revoke_relationship(
+            idempotency_key="revoke",
+            relationship_id=revoked["relationship_id"],
+            expected_version=1,
+            reason="revoked",
+            actor="agent-1",
+        )
+        result = self.gw.analyze_coverage(
+            self._coverage_request([req["item_id"]], [ver["item_id"]])
+        )
+        self.assertEqual(result["covered_count"], 0)
+        self.assertEqual(result["requirements"][0]["status"], "UNCOVERED")
+
+        self._relationship(req, ver, "rel-required", "REQUIRES")
+        still = self.gw.analyze_coverage(
+            self._coverage_request(
+                [req["item_id"]], [ver["item_id"]], "DEPENDS_ON"
+            )
+        )
+        self.assertEqual(still["covered_count"], 0)
+        selected = self.gw.analyze_coverage(
+            self._coverage_request(
+                [req["item_id"]], [ver["item_id"]], "REQUIRES"
+            )
+        )
+        self.assertEqual(selected["covered_count"], 1)
+
+    # -- validation and error mapping ------------------------------------
+
+    def test_request_validation(self):
+        req = self._item("req")
+        ver = self._item("ver")
+        req_id, ver_id = req["item_id"], ver["item_id"]
+
+        unknown = self.gw.analyze_coverage(
+            self._coverage_request([req_id], [ver_id], extra=1)
+        )
+        self.assertEqual(unknown["error"]["code"], "UNKNOWN_FIELD")
+
+        for version in (0, 2, -1):
+            result = self.gw.analyze_coverage(
+                self._coverage_request(
+                    [req_id], [ver_id], schema_version=version
+                )
+            )
+            self.assertEqual(
+                result["error"]["code"], "UNSUPPORTED_SCHEMA_VERSION"
+            )
+        for version in ("1", 1.0, True, None):
+            result = self.gw.analyze_coverage(
+                self._coverage_request(
+                    [req_id], [ver_id], schema_version=version
+                )
+            )
+            self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+
+        for field in (
+            "task_id", "requirement_item_ids",
+            "verification_item_ids", "relation_type",
+        ):
+            doc = self._coverage_request([req_id], [ver_id])
+            del doc[field]
+            result = self.gw.analyze_coverage(doc)
+            self.assertEqual(
+                result["error"]["code"], "VALIDATION_ERROR", field
+            )
+
+        for task_id in ("", 5, None):
+            result = self.gw.analyze_coverage(
+                self._coverage_request(
+                    [req_id], [ver_id], task_id=task_id
+                )
+            )
+            self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+
+        bad_lists = (
+            ([], [ver_id]),
+            ([req_id], []),
+            ([req_id, req_id], [ver_id]),
+            ([req_id], [ver_id, ver_id]),
+            ([req_id], [req_id]),
+            ([req_id], [ver_id, req_id]),
+            (req_id, [ver_id]),
+            ([req_id], ver_id),
+            ([req_id], None),
+            ([req_id], ["",]),
+            ([req_id], [None]),
+            ([req_id], [1]),
+            ([], []),
+        )
+        for requirement_ids, verification_ids in bad_lists:
+            with self.subTest(
+                requirement_ids=requirement_ids,
+                verification_ids=verification_ids,
+            ):
+                result = self.gw.analyze_coverage(
+                    self._coverage_request(
+                        requirement_ids, verification_ids
+                    )
+                )
+                self.assertEqual(
+                    result["ok"], False, (requirement_ids, verification_ids)
+                )
+                self.assertEqual(
+                    result["error"]["code"],
+                    "VALIDATION_ERROR",
+                    (requirement_ids, verification_ids),
+                )
+
+        for relation_type in ("VERIFIES", "depends_on", "", "DEPENDS_ON ", None, 1):
+            with self.subTest(relation_type=relation_type):
+                result = self.gw.analyze_coverage(
+                    self._coverage_request(
+                        [req_id], [ver_id], relation_type=relation_type
+                    )
+                )
+                self.assertEqual(result["ok"], False)
+                self.assertEqual(
+                    result["error"]["code"], "VALIDATION_ERROR"
+                )
+
+    def test_missing_task_and_missing_or_cross_task_items(self):
+        req = self._item("req")
+        ver = self._item("ver")
+        missing_task = self.gw.analyze_coverage(
+            self._coverage_request(
+                [req["item_id"]], [ver["item_id"]],
+                task_id="no-such-task",
+            )
+        )
+        self.assertEqual(missing_task["error"]["code"], "TASK_NOT_FOUND")
+
+        missing_req = self.gw.analyze_coverage(
+            self._coverage_request(["missing-req"], [ver["item_id"]])
+        )
+        self.assertEqual(missing_req["error"]["code"], "ITEM_NOT_FOUND")
+        missing_ver = self.gw.analyze_coverage(
+            self._coverage_request([req["item_id"]], ["missing-ver"])
+        )
+        self.assertEqual(missing_ver["error"]["code"], "ITEM_NOT_FOUND")
+
+        other = self.rsm.create_task(idempotency_key="other", title="O")
+        foreign = self.rsm.add_item(
+            idempotency_key="foreign", task_id=other["task_id"],
+            item_type="FACT", content="f",
+        )
+        cross_req = self.gw.analyze_coverage(
+            self._coverage_request(
+                [foreign["item_id"]], [ver["item_id"]]
+            )
+        )
+        self.assertEqual(cross_req["error"]["code"], "ITEM_NOT_FOUND")
+        cross_ver = self.gw.analyze_coverage(
+            self._coverage_request(
+                [req["item_id"]], [foreign["item_id"]]
+            )
+        )
+        self.assertEqual(cross_ver["error"]["code"], "ITEM_NOT_FOUND")
+
+    def test_corrupted_projection_returns_integrity_violation(self):
+        req = self._item("req")
+        ver = self._item("ver")
+        self._relationship(req, ver, "rel")
+        self.store.connection.execute("PRAGMA foreign_keys = OFF")
+        self.store.connection.execute(
+            "UPDATE relationships SET source_item_id = ? WHERE task_id = ?",
+            ("missing-endpoint", self.task_id),
+        )
+        self.store.connection.execute("PRAGMA foreign_keys = ON")
+
+        result = self.gw.analyze_coverage(
+            self._coverage_request([req["item_id"]], [ver["item_id"]])
+        )
+        self.assertEqual(result["ok"], False)
+        self.assertEqual(result["error"]["code"], "INTEGRITY_VIOLATION")
+
+    def test_corrupted_unselected_relationship_returns_integrity_violation(self):
+        req = self._item("req")
+        ver = self._item("ver")
+        other = self._item("other")
+        self._relationship(req, ver, "rel-selected")
+        unselected = self._relationship(other, req, "rel-unselected")
+        self.store.connection.execute("PRAGMA foreign_keys = OFF")
+        self.store.connection.execute(
+            "UPDATE relationships SET target_item_id = ? WHERE relationship_id = ?",
+            ("missing-endpoint", unselected["relationship_id"]),
+        )
+        self.store.connection.execute("PRAGMA foreign_keys = ON")
+
+        result = self.gw.analyze_coverage(
+            self._coverage_request([req["item_id"]], [ver["item_id"]])
+        )
+        self.assertEqual(result["ok"], False)
+        self.assertEqual(result["error"]["code"], "INTEGRITY_VIOLATION")
+
+    def test_mapping_string_bytes_produce_identical_results_and_errors(self):
+        req = self._item("req")
+        ver = self._item("ver")
+        self._relationship(req, ver, "rel")
+        payload = self._coverage_request([req["item_id"]], [ver["item_id"]])
+
+        def variants(doc):
+            return (
+                doc,
+                json.dumps(doc),
+                json.dumps(doc).encode("utf-8"),
+            )
+
+        results = [
+            self.gw.analyze_coverage(request)
+            for request in variants(payload)
+        ]
+        self.assertEqual(results[0]["kind"], "COVERAGE_ANALYSIS")
+        self.assertEqual(results[0], results[1])
+        self.assertEqual(results[0], results[2])
+
+        tuple_payload = dict(payload)
+        tuple_payload["requirement_item_ids"] = tuple(
+            payload["requirement_item_ids"]
+        )
+        tuple_payload["verification_item_ids"] = tuple(
+            payload["verification_item_ids"]
+        )
+        self.assertEqual(
+            self.gw.analyze_coverage(tuple_payload), results[0]
+        )
+
+        invalid_cases = (
+            (self._coverage_request(payload["requirement_item_ids"],
+                                    payload["verification_item_ids"], extra=1),
+             "UNKNOWN_FIELD"),
+            (self._coverage_request(payload["requirement_item_ids"],
+                                    payload["verification_item_ids"],
+                                    schema_version=2),
+             "UNSUPPORTED_SCHEMA_VERSION"),
+            (self._coverage_request(payload["requirement_item_ids"],
+                                    payload["verification_item_ids"],
+                                    relation_type="depends_on"),
+             "VALIDATION_ERROR"),
+            (self._coverage_request([req["item_id"]],
+                                    [req["item_id"]]),
+             "VALIDATION_ERROR"),
+            (self._coverage_request([req["item_id"], req["item_id"]],
+                                    [ver["item_id"]]),
+             "VALIDATION_ERROR"),
+            (self._coverage_request(["missing"], [ver["item_id"]]),
+             "ITEM_NOT_FOUND"),
+            (self._coverage_request(payload["requirement_item_ids"],
+                                    payload["verification_item_ids"],
+                                    task_id="missing-task"),
+             "TASK_NOT_FOUND"),
+        )
+        for doc, expected_code in invalid_cases:
+            with self.subTest(expected_code=expected_code, doc=doc):
+                error_results = [
+                    self.gw.analyze_coverage(request)
+                    for request in variants(doc)
+                ]
+                for result in error_results:
+                    self.assertEqual(result["ok"], False)
+                    self.assertEqual(
+                        result["error"]["code"], expected_code
+                    )
+                self.assertEqual(error_results[0], error_results[1])
+                self.assertEqual(error_results[0], error_results[2])
+
+    def test_transport_validation_and_oversized_request(self):
+        req = self._item("req")
+        ver = self._item("ver")
+        payload = self._coverage_request([req["item_id"]], [ver["item_id"]])
+        for request in (payload, json.dumps(payload).encode("utf-8")):
+            with self.subTest(kind=type(request).__name__):
+                result = self.gw.analyze_coverage(request)
+                self.assertEqual(result["kind"], "COVERAGE_ANALYSIS")
+        for raw in ("{broken", "[1,2]", '"text"', "42", "null"):
+            result = self.gw.analyze_coverage(raw)
+            self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+        duplicate = (
+            '{"schema_version":1,"task_id":"a","task_id":"b",'
+            '"requirement_item_ids":[],"verification_item_ids":[],'
+            '"relation_type":"DEPENDS_ON"}'
+        )
+        self.assertEqual(
+            self.gw.analyze_coverage(duplicate)["error"]["code"],
+            "VALIDATION_ERROR",
+        )
+        gw = AgentGateway(
+            self.rsm, limits=ContextLimits(max_request_bytes=64)
+        )
+        oversized = gw.analyze_coverage(json.dumps(payload))
+        self.assertEqual(
+            oversized["error"]["code"], "REQUEST_TOO_LARGE"
+        )
+
+    # -- read-only, snapshot, determinism --------------------------------
+
+    def test_analysis_mutates_nothing_including_error_paths(self):
+        req = self._item("req")
+        ver = self._item("ver")
+        self._relationship(req, ver, "rel")
+        before = self._state_dump()
+        replay_before = self.rsm.verify_replay(task_id=self.task_id)
+
+        ok = self.gw.analyze_coverage(
+            self._coverage_request([req["item_id"]], [ver["item_id"]])
+        )
+        self.assertEqual(ok["kind"], "COVERAGE_ANALYSIS")
+        self.gw.analyze_coverage(
+            self._coverage_request(["missing"], [ver["item_id"]])
+        )
+        self.gw.analyze_coverage(
+            self._coverage_request(
+                [req["item_id"]], [ver["item_id"]], "VERIFIES"
+            )
+        )
+        self.gw.analyze_coverage("{broken")
+
+        self.assertEqual(self._state_dump(), before)
+        replay_after = self.rsm.verify_replay(task_id=self.task_id)
+        self.assertTrue(replay_after.consistent)
+        self.assertEqual(
+            replay_after.event_count, replay_before.event_count
+        )
+
+    def test_watermark_tracks_task_and_response_is_deterministic(self):
+        req_a = self._item("req-a")
+        req_b = self._item("req-b")
+        ver = self._item("ver")
+        self._relationship(req_b, ver, "rel")
+        first = self.gw.analyze_coverage(
+            self._coverage_request(
+                [req_a["item_id"], req_b["item_id"]],
+                [ver["item_id"]],
+            )
+        )
+        self.assertEqual(first["evaluated_at_sequence"], self._watermark())
+        second = self.gw.analyze_coverage(
+            self._coverage_request(
+                [req_b["item_id"], req_a["item_id"]],
+                [ver["item_id"]],
+            )
+        )
+        self.assertEqual(first, second)
+
+        self._item("later")
+        third = self.gw.analyze_coverage(
+            self._coverage_request(
+                [req_a["item_id"], req_b["item_id"]],
+                [ver["item_id"]],
+            )
+        )
+        self.assertEqual(
+            third["evaluated_at_sequence"],
+            first["evaluated_at_sequence"] + 1,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

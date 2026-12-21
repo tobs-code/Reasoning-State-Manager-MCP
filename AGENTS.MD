@@ -31,8 +31,8 @@ Grundlegende Architekturziele (Priorität absteigend):
 
 Stand: Die Implementierung der Phasen 1 bis 10 ist abgeschlossen und stellt
 einen stabilen Meilenstein dar (Meilenstein-Commit `62a079e`). Der
-zuletzt verifizierte vollständige Testlauf meldet `1120 passed,
-646 subtests` (`python -m pytest tests/`, Python 3.14). Es gibt keine
+zuletzt verifizierte vollständige Testlauf meldet `1152 passed,
+691 subtests` (`python -m pytest tests/`, Python 3.14). Es gibt keine
 aktive Entwicklungsphase. Weitere Änderungen erfordern einen konkreten Auftrag,
 reproduzierbare Fehler oder nachgewiesene Einschränkungen — keine
 spekulative Feature-Erweiterung.
@@ -263,7 +263,7 @@ Bei jeder Änderung ist zu prüfen:
   der Änderung).
 - **Relevante Regressionstests** der benachbarten Funktionalität.
 - **Vollständige Suite** `python -m pytest tests/` — zuletzt verifizierter
-  Lauf: `1120 passed, 646 subtests` (Python 3.14) — soweit Umfang und
+  Lauf: `1152 passed, 691 subtests` (Python 3.14) — soweit Umfang und
   Umgebung es zulassen.
   `benchmarks/test_datasets.py` (68 Tests) ist eine separate Suite für
   Benchmark-Generatoren.

@@ -35,6 +35,11 @@ class RelationshipType(StrEnum):
     CONTRADICTS = "CONTRADICTS"
 
 
+class CoverageStatus(StrEnum):
+    COVERED = "COVERED"
+    UNCOVERED = "UNCOVERED"
+
+
 @dataclass(frozen=True)
 class Task:
     task_id: str
@@ -208,6 +213,37 @@ class GraphAnalysisResult(NamedTuple):
     result: AnalysisResult
     evaluated_at_sequence: int
     incomplete_reasons: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class CoverageLink:
+    """Aktive direkte Relationship zwischen ausgewählter Requirement und Verification."""
+    relationship_id: str
+    verification_item_id: str
+    source_item_id: str
+    target_item_id: str
+
+
+@dataclass(frozen=True)
+class RequirementCoverage:
+    """Struktureller Coverage-Status einer explizit ausgewählten Requirement."""
+    requirement_item_id: str
+    status: CoverageStatus
+    links: tuple[CoverageLink, ...]
+
+
+class CoverageReport(NamedTuple):
+    """Read-only Ergebnis der strukturellen Coverage-Analyse.
+
+    Die Aussage ist auf die explizit übergebenen Requirement-/Verification-IDs
+    und den gewählten Relationship-Typ beschränkt. ``evaluated_at_sequence``
+    stammt aus demselben Read-Snapshot wie die ausgewerteten Daten.
+    """
+    task_id: str
+    relation_type: str
+    verification_item_ids: tuple[str, ...]
+    evaluated_at_sequence: int
+    requirements: tuple[RequirementCoverage, ...]
 
 
 @dataclass(frozen=True)

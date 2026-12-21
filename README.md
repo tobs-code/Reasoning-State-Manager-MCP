@@ -210,6 +210,10 @@ Trust boundaries:
 **Analysis (all read-only)**
 
 - Transitive dependencies and impact, direct dependencies, impact candidates
+- Structural coverage analysis (`analyze_coverage`): direct ACTIVE
+  relationships between explicitly supplied requirement and verification item
+  IDs for an explicitly chosen relationship type; no role inference, item
+  status evaluation, or transitive coverage
 - Conflict detection (`analyze_conflicts`, `analyze_historical_conflicts`)
 - Policy evaluation (`evaluate_policy`), change/proposal simulation
   (`simulate_changes`, `simulate_proposals`)
@@ -227,6 +231,10 @@ Trust boundaries:
 - `AgentGateway.analyze_item_graph` — read-only, task-scoped structural
   analysis of the item relationship graph (`DEPENDENCIES`/`IMPACT` modes,
   bounded traversal with explicit `complete`/`incomplete_reasons`, Phase 10)
+- `AgentGateway.analyze_coverage` — read-only structural coverage of
+  explicitly selected requirement/verification item IDs under an explicitly
+  chosen relationship type, with a single-read-snapshot watermark (not
+  exposed via MCP)
 - `AgentGateway.submit_change_request` — full validation report (check matrix,
   freshness, handoff consistency); never mutates
 - `AgentGateway.execute_change_request` — idempotent execution envelope with
@@ -280,7 +288,7 @@ The test suite verifies, among other things:
 - **Replay** — `verify_replay` consistency checked independently after every
   scenario.
 
-**Current regression:** `1120 passed, 646 subtests` (`pytest tests/`, Python
+**Current regression:** `1152 passed, 691 subtests` (`pytest tests/`, Python
 3.14). Crash tests cover the `ADD_ITEM` operation as the representative
 mutation path; other operations share the same transaction machinery.
 
@@ -511,7 +519,7 @@ repository root as the working directory, using an interpreter that has
 
 The implementation through Phase 10 is stable at milestone commit `62a079e`.
 
-The current regression suite reports **1120 passed tests and 646 subtests**.
+The current regression suite reports **1152 passed tests and 691 subtests**.
 
 There is no active development phase. Further changes are driven by concrete
 requirements, reproducible defects, or demonstrated limitations rather than
@@ -524,6 +532,8 @@ speculative feature expansion.
   idempotency, and execute path
 - [Execute Implementation Plan](docs/rsm-agent-execution-implementation-plan.md)
   — step-by-step implementation record, audits, and deviations
+- [Coverage Analysis](docs/rsm-coverage-analysis-spec.md) — read-only
+  structural coverage semantics and Gateway request/response contract
 - [MCP Execute Integration](docs/rsm-mcp-execute-integration.md) — MCP adapter
   contract and verification notes
 - [MCP Request Contract](docs/rsm-mcp-request-contract.md) — authoritative

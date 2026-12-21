@@ -29,9 +29,10 @@ from .errors import (
 from .models import (AnalysisResult, ContextEvent, ContextEvidence, ContextHistory, ContextItem,
                      ContextItemEvidence, ContextObject, ContextProvenance,
                      ContextRelationship, ContextSnapshot, ContextTask,
-                     ConflictReport, DependencyResult, GraphAnalysisResult, HistoricalContextObject,
-                     ImpactResult, ItemStatus, ItemType, RelationshipType, ReplayRecord, ReplayResult,
-                     Snapshot, TaskListPage, TransitionProposal)
+                     ConflictReport, CoverageLink, CoverageReport, CoverageStatus, DependencyResult,
+                     GraphAnalysisResult, HistoricalContextObject, ImpactResult, ItemStatus, ItemType,
+                     RelationshipType, ReplayRecord, ReplayResult, RequirementCoverage, Snapshot,
+                     TaskListPage, TransitionProposal)
 from .transitions import FINAL_REQUIRING_SUPPORT, validate_transition
 from .traversal import traverse_detailed
 
@@ -191,6 +192,24 @@ def _validate_analysis_limits(max_depth: int | None, max_nodes: int | None) -> N
         raise ValidationError("invalid max_nodes")
 
 
+def _coverage_ids(values: Any, field: str) -> tuple[str, ...]:
+    if (
+        isinstance(values, (str, bytes, Mapping))
+        or not isinstance(values, Iterable)
+    ):
+        raise ValidationError(f"{field} must be an iterable of item IDs")
+    normalized: list[str] = []
+    for value in values:
+        if type(value) is not str or not value:
+            raise ValidationError(f"{field} must contain non-empty strings")
+        normalized.append(value)
+    if not normalized:
+        raise ValidationError(f"{field} must not be empty")
+    if len(set(normalized)) != len(normalized):
+        raise ValidationError(f"{field} must not contain duplicate item IDs")
+    return tuple(sorted(normalized))
+
+
 _ANALYSIS_RELATION_TYPES = {"RELATES_TO", "DEPENDS_ON", "REQUIRES", "CONTRADICTS"}
 _ANALYSIS_SYMMETRIC_TYPES = {"RELATES_TO", "CONTRADICTS"}
 _ANALYSIS_RELATIONSHIP_FIELDS = (
@@ -219,7 +238,7 @@ def _validate_analysis_relationships(task_id: str, item_ids: set[str], relations
             if not _analysis_text(relationship[field]):
                 raise IntegrityViolation(f"invalid relationship {field}")
         created_by = relationship["created_by"]
-        if not _analysis_text(created_by) or len(created_by.strip()) > 128:
+        if not _analysis_text(created_by) or created_by != created_by.strip() or len(created_by) > 128:
             raise IntegrityViolation("invalid relationship created_by")
         if relationship["task_id"] != task_id:
             raise IntegrityViolation("relationship belongs to a different task")
@@ -247,7 +266,7 @@ def _validate_analysis_relationships(task_id: str, item_ids: set[str], relations
             if not _analysis_text(relationship["revoked_at"]):
                 raise IntegrityViolation("revoked relationship is missing revoked_at")
             revoked_reason = relationship["revoked_reason"]
-            if not _analysis_text(revoked_reason) or len(revoked_reason.strip()) > 2000:
+            if not _analysis_text(revoked_reason) or revoked_reason != revoked_reason.strip() or len(revoked_reason) > 2000:
                 raise IntegrityViolation("invalid revoked_reason")
 
 
@@ -515,6 +534,113 @@ class ReasoningStateManager:
         _validate_analysis_relationships(task_id, item_ids, relationships)
         result, reasons = _run_analysis_detailed(item_id, relationships, analysis, max_depth=max_depth, max_nodes=max_nodes)
         return GraphAnalysisResult(result, evaluated_at_sequence, reasons)
+
+    def analyze_coverage(self, *, task_id: str, requirement_ids: Iterable[str], verification_ids: Iterable[str], relation_type: str) -> CoverageReport:
+        """Read-only strukturelle Coverage-Analyse über explizit gewählte Items.
+
+        Requirements und Verifications werden ausschließlich über die
+        übergebenen IDs bestimmt; ein aktiver Relationship-Typ wird explizit
+        gewählt. Die Aussage ist auf diese Auswahl beschränkt und trifft keine
+        Aussage über Verifikationserfolg, Erfüllung oder Item-Status.
+        """
+        requirements = _coverage_ids(requirement_ids, "requirement_ids")
+        verifications = _coverage_ids(verification_ids, "verification_ids")
+        if set(requirements) & set(verifications):
+            raise ValidationError(
+                "requirement_ids and verification_ids must be disjoint"
+            )
+        selected_type = self._relationship_type(relation_type)
+        with self.store._read_transaction() as conn:
+            task = self._task(conn, task_id)
+            evaluated_at_sequence = task["last_event_seq"]
+            item_ids = {
+                row["item_id"]
+                for row in conn.execute(
+                    "SELECT item_id FROM items WHERE task_id = ?", (task_id,)
+                )
+            }
+            for item_id in requirements + verifications:
+                if item_id not in item_ids:
+                    raise ItemNotFound(item_id)
+            rows = conn.execute(
+                "SELECT * FROM relationships WHERE task_id = ? ORDER BY relationship_id",
+                (task_id,),
+            ).fetchall()
+        relationships = [self._relationship(row) for row in rows]
+        _validate_analysis_relationships(task_id, item_ids, relationships)
+        # Die Coverage-Analyse liest die aktuelle Projektion; dort erzwingt
+        # der Unique-Index eindeutige aktive Identitäten. Eine korrupte
+        # Projektion mit Duplikaten wird nicht stillschweigend dedupliziert.
+        # Historische ContextObject-Snapshots bleiben von dieser Regel
+        # unberührt (dort sind Dubletten bestehender Vertrag).
+        active_identities: set[tuple[str, str, str]] = set()
+        for relationship in relationships:
+            if relationship["status"] != "ACTIVE":
+                continue
+            identity = (
+                relationship["source_item_id"],
+                relationship["target_item_id"],
+                relationship["relation_type"],
+            )
+            if identity in active_identities:
+                raise IntegrityViolation(
+                    "duplicate active relationship identity"
+                )
+            active_identities.add(identity)
+
+        requirement_set = set(requirements)
+        verification_set = set(verifications)
+        links_by_requirement: dict[str, dict[str, CoverageLink]] = {
+            item_id: {} for item_id in requirements
+        }
+        for relationship in relationships:
+            if (
+                relationship["status"] != "ACTIVE"
+                or relationship["relation_type"] != selected_type
+            ):
+                continue
+            source_id = relationship["source_item_id"]
+            target_id = relationship["target_item_id"]
+            if source_id in requirement_set and target_id in verification_set:
+                requirement_id, verification_id = source_id, target_id
+            elif target_id in requirement_set and source_id in verification_set:
+                requirement_id, verification_id = target_id, source_id
+            else:
+                continue
+            relationship_id = relationship["relationship_id"]
+            # Keyed by relationship_id: the same persisted edge can never
+            # produce duplicate links or duplicate requirement results.
+            links_by_requirement[requirement_id][relationship_id] = CoverageLink(
+                relationship_id=relationship_id,
+                verification_item_id=verification_id,
+                source_item_id=source_id,
+                target_item_id=target_id,
+            )
+
+        requirement_results: list[RequirementCoverage] = []
+        for requirement_id in requirements:
+            links = tuple(
+                sorted(
+                    links_by_requirement[requirement_id].values(),
+                    key=lambda link: (
+                        link.verification_item_id,
+                        link.relationship_id,
+                    ),
+                )
+            )
+            status = (
+                CoverageStatus.COVERED if links else CoverageStatus.UNCOVERED
+            )
+            requirement_results.append(
+                RequirementCoverage(requirement_id, status, links)
+            )
+        return CoverageReport(
+            task_id=task_id,
+            relation_type=selected_type,
+            verification_item_ids=verifications,
+            evaluated_at_sequence=evaluated_at_sequence,
+            requirements=tuple(requirement_results),
+        )
 
     def analyze_historical_context(self, *, context: HistoricalContextObject, item_id: str, analysis: str, max_depth: int | None = None, max_nodes: int | None = None):
         if not isinstance(context, HistoricalContextObject):
