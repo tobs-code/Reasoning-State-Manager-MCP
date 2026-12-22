@@ -76,7 +76,7 @@ def build_server(
         name="rsm-request-contract",
         title="RSM MCP Request Contract",
         description=(
-            "Complete request and response contract for the ten RSM MCP "
+            "Complete request and response contract for the eleven RSM MCP "
             "tools, including request schemas, JSON examples, idempotency, "
             "submit/execute semantics, and error codes."
         ),
