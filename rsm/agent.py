@@ -63,6 +63,7 @@ from rsm.models import (
     ItemStatus,
     ItemType,
     RelationshipType,
+    RequirementCoverageState,
     Snapshot,
     SupportingRule,
 )
@@ -329,6 +330,17 @@ _DEPENDENCY_VALIDITY_CONTRACT_VERSIONS = {
     "dependency_validity_analysis": 1,
 }
 
+# AnalyzeCoverageCompletenessRequest (docs/rsm-coverage-completeness-spec.md):
+# read-only Coverage-Vollständigkeitsanalyse. Das REQUIREMENT-Inventar wird
+# aus dem Task-Bestand selbst ermittelt — es gibt nur ``task_id``.
+_COVERAGE_COMPLETENESS_REQUEST_FIELDS = {
+    "schema_version",
+    "task_id",
+}
+_COVERAGE_COMPLETENESS_CONTRACT_VERSIONS = {
+    "coverage_completeness_analysis": 1,
+}
+
 _VALIDATION_CONTRACT_VERSIONS = {
     "context_document": 1,
     "change_request": 1,
@@ -590,6 +602,22 @@ class AgentGateway:
     def analyze_dependency_validity(self, request: Mapping | str | bytes) -> dict[str, Any]:
         try:
             return self._analyze_dependency_validity(request)
+        except _Reject as exc:
+            return _error_document(exc.code, str(exc), exc.details)
+        except RequestTooLarge as exc:
+            return _error_document("REQUEST_TOO_LARGE", str(exc))
+        except ContextTooLarge as exc:
+            return _error_document("CONTEXT_TOO_LARGE", str(exc))
+        except ValidationError as exc:
+            return _error_document("VALIDATION_ERROR", str(exc))
+        except Exception:
+            return _error_document(
+                "INTERNAL_ERROR", "internal error", {"internal": True}
+            )
+
+    def analyze_coverage_completeness(self, request: Mapping | str | bytes) -> dict[str, Any]:
+        try:
+            return self._analyze_coverage_completeness(request)
         except _Reject as exc:
             return _error_document(exc.code, str(exc), exc.details)
         except RequestTooLarge as exc:
@@ -1261,6 +1289,118 @@ class AgentGateway:
                 "ALL_PREREQUISITES_ACTIVE / "
                 "HAS_NON_ACTIVE_PREREQUISITE) — no transitive analysis, "
                 "no status cascade and no mutation",
+            ],
+        }
+
+    def _analyze_coverage_completeness(self, request: Mapping | str | bytes) -> dict[str, Any]:
+        document_in = self._parse_input(request)
+        req = self._validate_coverage_completeness_request(document_in)
+        try:
+            report = self._manager.analyze_coverage_completeness(
+                task_id=req["task_id"]
+            )
+        except Exception as exc:
+            raise _map_storage_error(exc) from exc
+        return self._coverage_completeness_document(req, report)
+
+    def _validate_coverage_completeness_request(
+        self, doc: dict[str, Any]
+    ) -> dict[str, Any]:
+        _check_fields(
+            doc,
+            _COVERAGE_COMPLETENESS_REQUEST_FIELDS,
+            "analyze_coverage_completeness request",
+        )
+        schema_version = _require_int(doc, "schema_version")
+        if schema_version != 1:
+            raise _Reject(
+                "UNSUPPORTED_SCHEMA_VERSION", "unsupported schema_version"
+            )
+        task_id = _require_id(doc, "task_id")
+        return {"task_id": task_id}
+
+    def _coverage_completeness_document(
+        self, req: dict[str, Any], report: Any
+    ) -> dict[str, Any]:
+        requirements = []
+        state_counts = {
+            state.value: 0 for state in RequirementCoverageState
+        }
+        for entry in report.requirements:
+            links = [
+                {
+                    "relationship_id": link.relationship_id,
+                    "verification_item_id": link.verification_item_id,
+                    "verification_status": link.verification_status.value,
+                    "source_item_id": link.source_item_id,
+                    "target_item_id": link.target_item_id,
+                }
+                for link in entry.links
+            ]
+            state_counts[entry.state.value] += 1
+            requirements.append(
+                {
+                    "requirement_item_id": entry.requirement_item_id,
+                    "requirement_status": entry.requirement_status.value,
+                    "state": entry.state.value,
+                    "links": links,
+                }
+            )
+        nonconforming_links = [
+            {
+                "relationship_id": link.relationship_id,
+                "source_item_id": link.source_item_id,
+                "target_item_id": link.target_item_id,
+                "source_item_type": link.source_item_type.value,
+                "target_item_type": link.target_item_type.value,
+                "reason": link.reason.value,
+            }
+            for link in report.nonconforming_links
+        ]
+        return {
+            "schema_version": 1,
+            "kind": "COVERAGE_COMPLETENESS_ANALYSIS",
+            "task_id": req["task_id"],
+            "relation_type": report.relation_type.value,
+            "evaluated_at_sequence": report.evaluated_at_sequence,
+            "requirement_count": report.requirement_count,
+            "assessed_count": report.assessed_count,
+            "covered_count": report.covered_count,
+            "uncovered_count": report.uncovered_count,
+            "not_applicable_count": report.not_applicable_count,
+            "state_counts": state_counts,
+            "requirements": requirements,
+            "nonconforming_links": nonconforming_links,
+            "consistency": "single_read_snapshot",
+            "contract_versions": dict(
+                _COVERAGE_COMPLETENESS_CONTRACT_VERSIONS
+            ),
+            "trust": {
+                "state_origin": "RSM_PROJECTION",
+                "content_trust": "NO_AGENT_CONTENT",
+                "note": (
+                    "results contain RSM projection identifiers, exact "
+                    "item statuses, coverage states and relationship "
+                    "metadata only — no item content, evidence, metadata, "
+                    "or agent-supplied text"
+                ),
+            },
+            "limitations": [
+                "The requirement inventory covers only items registered "
+                "as REQUIREMENT in this task; requirements existing "
+                "outside RSM cannot be detected",
+                "COVERED means a CONFIRMED VERIFICATION with an active, "
+                "correctly directed VERIFIES relationship exists — it is "
+                "a structural fact, not a statement about test success, "
+                "verification quality or requirement fulfillment",
+                "Only ACTIVE VERIFIES relationships are evaluated; "
+                "REVOKED relationships are invisible. Only direct "
+                "VERIFICATION -> REQUIREMENT edges count; there is no "
+                "transitive coverage and no status cascade",
+                "VERIFIES is not traversed by generic dependency or "
+                "impact analyses; this analysis is independent of "
+                "rsm_analyze_coverage, which evaluates caller-selected "
+                "item IDs under a caller-chosen relationship type",
             ],
         }
 

@@ -141,7 +141,8 @@ alle übrigen Core-Methoden (`get_*`, `list_*`, `propose_transition`,
 `idempotent_replay`, `get_snapshot`, `get_events`, `get_fork_provenance`)
 sowie die
 Gateway-Methoden `get_context`, `submit_change_request`, `verify_replay`,
-`list_tasks`, `analyze_item_graph` und die freien, storage-freien
+`list_tasks`, `analyze_item_graph`, `analyze_coverage`,
+`analyze_dependency_validity`, `analyze_coverage_completeness` und die freien, storage-freien
 Funktionen `evaluate_policy`, `simulate_changes`, `simulate_proposals`,
 `validate_approved_proposal`.
 

@@ -269,7 +269,12 @@ tatsächliche Serialisierung erfolgt über `BEGIN IMMEDIATE`.
   Item-Typen über die generischen Mechanismen unverändert.
 - Keine automatische Statuskaskade, keine Mutation, kein Task-Level-
   Status wie `ALL_REQUIREMENTS_SATISFIED`.
-- Keine Gateway- oder MCP-Erweiterung; `agent.py` ist unverändert.
+- Historischer Implementierungsumfang des Core-Commits: keine
+  Gateway- oder MCP-Erweiterung; `agent.py` war damals unverändert.
+  Die spätere Gateway-Methode `AgentGateway.analyze_coverage_completeness`
+  und das MCP-Tool `rsm_analyze_coverage_completeness` sind eine
+  separate, dünne Expositionsschicht; die Core-Implementierung bleibt
+  unverändert (Vertrag: `docs/rsm-mcp-request-contract.md` §14).
 
 ## 8. Bekannte Grenzen
 

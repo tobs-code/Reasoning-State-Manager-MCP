@@ -145,7 +145,7 @@ flowchart LR
     end
 
     subgraph Adapter["Transport adapter (optional)"]
-        MCP["MCP server (stdio)<br/>10 tools + contract resource"]
+        MCP["MCP server (stdio)<br/>11 tools + contract resource"]
     end
 
     subgraph Gateway["AgentGateway"]
@@ -254,15 +254,20 @@ Trust boundaries:
 - `AgentGateway.analyze_dependency_validity` — read-only status evaluation
   of direct active `REQUIRES` prerequisites of `DECISION` items, reporting
   exact prerequisite statuses (no mutation, no transitive analysis)
+- `AgentGateway.analyze_coverage_completeness` — read-only coverage
+  completeness derived from the task's own `REQUIREMENT` items and direct
+  ACTIVE `VERIFIES` (VERIFICATION → REQUIREMENT) edges, with a
+  single-read-snapshot watermark
 - `AgentGateway.submit_change_request` — full validation report (check matrix,
   freshness, handoff consistency); never mutates
 - `AgentGateway.execute_change_request` — idempotent execution envelope with
   replay probes, stale-context detection, and explicit handling of unknown
   commit outcomes
-- MCP server over stdio exposing exactly ten tools:
+- MCP server over stdio exposing exactly eleven tools:
   `rsm_create_task`, `rsm_fork_task`, `rsm_get_context`,
   `rsm_verify_replay`, `rsm_list_tasks`, `rsm_analyze_item_graph`,
   `rsm_analyze_coverage`, `rsm_analyze_dependency_validity`,
+  `rsm_analyze_coverage_completeness`,
   `rsm_submit_change_request`,
   `rsm_execute_change_request`, plus one read-only resource containing the
   complete request contract at `rsm://docs/request-contract/v1`
@@ -389,10 +394,11 @@ mutate state.
 python -m rsm.mcp_server --db state.sqlite
 ```
 
-The server exposes exactly ten tools — `rsm_create_task`,
+The server exposes exactly eleven tools — `rsm_create_task`,
 `rsm_fork_task`, `rsm_get_context`, `rsm_verify_replay`, `rsm_list_tasks`,
 `rsm_analyze_item_graph`, `rsm_analyze_coverage`,
-`rsm_analyze_dependency_validity`, `rsm_submit_change_request`,
+`rsm_analyze_dependency_validity`, `rsm_analyze_coverage_completeness`,
+`rsm_submit_change_request`,
 `rsm_execute_change_request` — all delegating to
 one shared `AgentGateway`. It also exposes the complete request contract as
 the read-only MCP resource `rsm://docs/request-contract/v1` (`text/markdown`).
@@ -458,7 +464,7 @@ workspace root. Create that file inside the RSM checkout:
 
 After saving the file, VS Code detects the new server and asks for trust.
 Start or restart it via the **MCP: List Servers** command (Command Palette);
-once running, the ten tools are offered to Copilot Chat like any other MCP
+once running, the eleven tools are offered to Copilot Chat like any other MCP
 tool.
 
 Newer VS Code versions also offer a Copilot-native format (`mcpServers` in
@@ -477,6 +483,7 @@ shown here remains supported.
 | `rsm_analyze_item_graph` | Analyzes the item relationship graph of one task: `DEPENDENCIES` (outgoing ACTIVE `DEPENDS_ON`/`REQUIRES`) or `IMPACT` (reversed directed + symmetric edges) reachability with bounded `max_depth`/`max_nodes`, explicit `complete`/`incomplete_reasons`, and the analyzed `evaluated_at_sequence` watermark | No — read-only |
 | `rsm_analyze_coverage` | Structural coverage between caller-selected requirement/verification item IDs under an explicitly chosen `relation_type`: direct ACTIVE relationships only, no transitive coverage, no item-status or truth assessment | No — read-only |
 | `rsm_analyze_dependency_validity` | Read-only status evaluation of direct active `REQUIRES` prerequisites of `DECISION` items: three structural states with exact prerequisite statuses — a non-`ACTIVE` status is reported verbatim, not judged | No — read-only |
+| `rsm_analyze_coverage_completeness` | Read-only coverage completeness: derives `REQUIREMENT` items from the task itself and evaluates direct ACTIVE `VERIFIES` (VERIFICATION → REQUIREMENT) edges — `COVERED`/`UNCOVERED`/`NOT_APPLICABLE` states, nonconforming links reported verbatim; structural fact only, no fulfillment claim | No — read-only |
 | `rsm_submit_change_request` | Optional preflight: validates a proposed change and returns a check matrix. `valid=true` means validation passed at the evaluated watermark — not approval, reservation, or execution | No — read-only |
 | `rsm_execute_change_request` | Authoritative execution: re-validates against the live state and, on success, commits the mutation through the core | Yes |
 

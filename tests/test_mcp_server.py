@@ -124,12 +124,13 @@ class MCPServerTests(unittest.TestCase):
 
     # -- tests -----------------------------------------------------------
 
-    def test_tool_inventory_exactly_ten(self):
+    def test_tool_inventory_exactly_eleven(self):
         tools = asyncio.run(self.server.list_tools())
         self.assertEqual(
             sorted(t.name for t in tools),
             [
                 "rsm_analyze_coverage",
+                "rsm_analyze_coverage_completeness",
                 "rsm_analyze_dependency_validity",
                 "rsm_analyze_item_graph",
                 "rsm_create_task",
@@ -165,6 +166,7 @@ class MCPServerTests(unittest.TestCase):
             set(tools),
             {
                 "rsm_analyze_coverage",
+                "rsm_analyze_coverage_completeness",
                 "rsm_analyze_dependency_validity",
                 "rsm_analyze_item_graph",
                 "rsm_create_task",
@@ -320,6 +322,24 @@ class MCPServerTests(unittest.TestCase):
         self.assertIn("no automatic status change", dv)
         self.assertIn("does not constitute approval or authorization", dv)
 
+        cc = " ".join(
+            tools["rsm_analyze_coverage_completeness"]
+            .description.lower()
+            .split()
+        )
+        self.assertIn("read-only", cc)
+        self.assertIn("requirement", cc)
+        self.assertIn("verifies", cc)
+        self.assertIn("verification", cc)
+        self.assertIn("covered", cc)
+        self.assertIn("uncovered", cc)
+        self.assertIn("not_applicable", cc)
+        self.assertIn("nonconforming", cc)
+        self.assertIn("single_read_snapshot", cc)
+        self.assertIn("no transitive", cc)
+        self.assertIn("structural fact", cc)
+        self.assertIn("does not constitute approval or authorization", cc)
+
     def test_request_contract_resource_is_static_and_read_only(self):
         before = self._persistent_state()
         resources = asyncio.run(self.server.list_resources())
@@ -409,6 +429,10 @@ class MCPServerTests(unittest.TestCase):
         bad_values = [123, {"a": 1}, ["x"], None, True]
         for tool_name, method in (
             ("rsm_analyze_coverage", "analyze_coverage"),
+            (
+                "rsm_analyze_coverage_completeness",
+                "analyze_coverage_completeness",
+            ),
             ("rsm_analyze_dependency_validity", "analyze_dependency_validity"),
             ("rsm_analyze_item_graph", "analyze_item_graph"),
             ("rsm_create_task", "create_task"),
@@ -524,6 +548,18 @@ class MCPServerTests(unittest.TestCase):
             "rsm_analyze_item_graph",
             {"request": "{broken"},
         )
+        self._call(
+            "rsm_analyze_coverage_completeness",
+            {
+                "request": json.dumps(
+                    {"schema_version": 1, "task_id": self.task_id}
+                )
+            },
+        )
+        self._call(
+            "rsm_analyze_coverage_completeness",
+            {"request": "{broken"},
+        )
 
         self.assertEqual(self._persistent_state(), before)
         replay_after = self.rsm.verify_replay(task_id=self.task_id)
@@ -540,6 +576,7 @@ class MCPServerTests(unittest.TestCase):
         tree = ast.parse(source.read_text(encoding="utf-8"))
         tool_names = {
             "rsm_analyze_coverage",
+            "rsm_analyze_coverage_completeness",
             "rsm_analyze_dependency_validity",
             "rsm_analyze_item_graph",
             "rsm_create_task",
@@ -574,6 +611,9 @@ class MCPServerTests(unittest.TestCase):
             self.assertIsInstance(call.func, ast.Attribute, node.name)
             expected = {
                 "rsm_analyze_coverage": "analyze_coverage",
+                "rsm_analyze_coverage_completeness": (
+                    "analyze_coverage_completeness"
+                ),
                 "rsm_analyze_dependency_validity": (
                     "analyze_dependency_validity"
                 ),
@@ -1652,9 +1692,136 @@ class MCPServerTests(unittest.TestCase):
         )
         self.assertEqual(self._persistent_state(), before)
 
+    # -- rsm_analyze_coverage_completeness -------------------------------
+
+    def _completeness_doc(self, **overrides) -> dict:
+        doc = {"schema_version": 1, "task_id": self.task_id}
+        doc.update(overrides)
+        return doc
+
+    def _completeness_fixture(self):
+        req = self.rsm.add_item(
+            idempotency_key="cc-req", task_id=self.task_id,
+            item_type="REQUIREMENT", content="requirement",
+        )
+        ver = self.rsm.add_item(
+            idempotency_key="cc-ver", task_id=self.task_id,
+            item_type="VERIFICATION", content="verification",
+        )
+        rel = self.rsm.create_relationship(
+            idempotency_key="cc-rel",
+            source_item_id=ver["item_id"],
+            target_item_id=req["item_id"],
+            relation_type="VERIFIES", reason="verifies", actor="agent-1",
+        )
+        return req, ver, rel
+
+    def test_analyze_coverage_completeness_schema_single_request(self):
+        tools = asyncio.run(self.server.list_tools())
+        tool = next(
+            t
+            for t in tools
+            if t.name == "rsm_analyze_coverage_completeness"
+        )
+        schema = tool.inputSchema
+        self.assertEqual(schema["type"], "object")
+        self.assertEqual(schema.get("required"), ["request"])
+        self.assertEqual(set(schema["properties"]), {"request"})
+        self.assertEqual(schema["properties"]["request"]["type"], "string")
+
+    def test_analyze_coverage_completeness_success_response(self):
+        req, ver, rel = self._completeness_fixture()
+        result = self._call(
+            "rsm_analyze_coverage_completeness",
+            {"request": json.dumps(self._completeness_doc())},
+        )
+        self.assertEqual(result["kind"], "COVERAGE_COMPLETENESS_ANALYSIS")
+        self.assertEqual(result["task_id"], self.task_id)
+        self.assertEqual(result["relation_type"], "VERIFIES")
+        self.assertEqual(result["requirement_count"], 1)
+        self.assertEqual(result["assessed_count"], 1)
+        self.assertEqual(result["covered_count"], 0)
+        self.assertEqual(result["uncovered_count"], 1)
+        self.assertEqual(result["not_applicable_count"], 0)
+        entry = result["requirements"][0]
+        self.assertEqual(entry["requirement_item_id"], req["item_id"])
+        self.assertEqual(entry["requirement_status"], "ACTIVE")
+        self.assertEqual(entry["state"], "UNCOVERED")
+        link = entry["links"][0]
+        self.assertEqual(link["relationship_id"], rel["relationship_id"])
+        self.assertEqual(link["verification_item_id"], ver["item_id"])
+        self.assertEqual(link["verification_status"], "ACTIVE")
+        self.assertEqual(result["consistency"], "single_read_snapshot")
+        self.assertEqual(
+            result["contract_versions"],
+            {"coverage_completeness_analysis": 1},
+        )
+        self.assertEqual(
+            result["trust"]["content_trust"], "NO_AGENT_CONTENT"
+        )
+        self.assertTrue(result["limitations"])
+        self.assertNotIn("error", result)
+
+    def test_analyze_coverage_completeness_error_documents(self):
+        for raw in ("{broken", "[1,2]", '"text"'):
+            result = self._call(
+                "rsm_analyze_coverage_completeness",
+                {"request": raw},
+            )
+            self.assertIn("error", result, raw)
+            self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+        # Fehlende Pflichtfelder / unbekannte Felder.
+        for doc in (
+            {"task_id": self.task_id},
+            {"schema_version": 1},
+            {"schema_version": 1, "task_id": self.task_id, "x": 1},
+        ):
+            result = self._call(
+                "rsm_analyze_coverage_completeness",
+                {"request": json.dumps(doc)},
+            )
+            self.assertIn("error", result, doc)
+        # Falsche schema_version.
+        result = self._call(
+            "rsm_analyze_coverage_completeness",
+            {"request": json.dumps(self._completeness_doc(schema_version=2))},
+        )
+        self.assertEqual(
+            result["error"]["code"], "UNSUPPORTED_SCHEMA_VERSION"
+        )
+        # Unbekannte Task → TASK_NOT_FOUND.
+        result = self._call(
+            "rsm_analyze_coverage_completeness",
+            {"request": json.dumps(self._completeness_doc(task_id="nope"))},
+        )
+        self.assertEqual(result["error"]["code"], "TASK_NOT_FOUND")
+
+    def test_analyze_coverage_completeness_result_identical_to_gateway(self):
+        self._completeness_fixture()
+        doc = self._completeness_doc()
+        direct = self.gw.analyze_coverage_completeness(json.dumps(doc))
+        via_mcp = self._call(
+            "rsm_analyze_coverage_completeness",
+            {"request": json.dumps(doc)},
+        )
+        self.assertEqual(via_mcp, direct)
+
+    def test_analyze_coverage_completeness_read_only(self):
+        self._completeness_fixture()
+        before = self._persistent_state()
+        self._call(
+            "rsm_analyze_coverage_completeness",
+            {"request": json.dumps(self._completeness_doc())},
+        )
+        self._call(
+            "rsm_analyze_coverage_completeness", {"request": "{broken"}
+        )
+        self.assertEqual(self._persistent_state(), before)
+
     def test_all_tools_share_single_gateway_instance(self):
         names = [
             "rsm_analyze_coverage",
+            "rsm_analyze_coverage_completeness",
             "rsm_analyze_dependency_validity",
             "rsm_analyze_item_graph",
             "rsm_create_task",
@@ -1842,6 +2009,7 @@ class MCPStdioIntegrationTests(unittest.TestCase):
                 sorted(tool.name for tool in tools.tools),
                 [
                     "rsm_analyze_coverage",
+                    "rsm_analyze_coverage_completeness",
                     "rsm_analyze_dependency_validity",
                     "rsm_analyze_item_graph",
                     "rsm_create_task",
@@ -1910,6 +2078,7 @@ class MCPStdioIntegrationTests(unittest.TestCase):
                 names,
                 [
                     "rsm_analyze_coverage",
+                    "rsm_analyze_coverage_completeness",
                     "rsm_analyze_dependency_validity",
                     "rsm_analyze_item_graph",
                     "rsm_create_task",

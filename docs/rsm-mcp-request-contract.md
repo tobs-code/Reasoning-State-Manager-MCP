@@ -1,6 +1,6 @@
 # RSM MCP Request Contract
 
-**Authoritative wire contract for the ten MCP tools.** This document describes
+**Authoritative wire contract for the eleven MCP tools.** This document describes
 exactly what an MCP client must send so that requests are accepted without
 trial-and-error probing of validation errors. It was verified against the
 implementation (`rsm/agent.py`, `rsm/core.py`, `rsm/models.py`,
@@ -153,16 +153,21 @@ values (`item_id`, `evidence_id`, `relationship_id`, `content_hash`,
 
 Common value domains:
 
-- `item_type`: `FACT`, `HYPOTHESIS`, `DECISION`, `CONSTRAINT`, `OPEN`
+- `item_type`: `FACT`, `HYPOTHESIS`, `DECISION`, `CONSTRAINT`, `OPEN`,
+  `REQUIREMENT`, `VERIFICATION`
 - `target_status`: `ACTIVE`, `UNDER_REVIEW`, `CONFIRMED`, `REJECTED`,
   `INVALIDATED`, `RESOLVED`
 - `relation` (LINK_EVIDENCE): `SUPPORTS`, `CONTRADICTS`, `CONTEXT`
-- `relation_type`: `RELATES_TO`, `DEPENDS_ON`, `REQUIRES`, `CONTRADICTS`
+- `relation_type`: `RELATES_TO`, `DEPENDS_ON`, `REQUIRES`, `CONTRADICTS`,
+  `VERIFIES`
 - Enum matching is exact (uppercase); lowercase variants are rejected.
 
 Enum values are case-sensitive at the gateway. `relation_type`/`relation`
 semantics: `RELATES_TO` and `CONTRADICTS` are symmetric (endpoints are stored
-in canonical sorted order); `DEPENDS_ON` and `REQUIRES` are directed.
+in canonical sorted order); `DEPENDS_ON`, `REQUIRES` and `VERIFIES` are
+directed. `VERIFIES` is intended as VERIFICATION → REQUIREMENT (see §14);
+the gateway does not enforce endpoint item types on creation — conformance
+is evaluated by `rsm_analyze_coverage_completeness`.
 
 ### 5.1 `ADD_ITEM`
 
@@ -259,7 +264,7 @@ Requires setup: an `ADD_ITEM` and an `ADD_EVIDENCE` executed first.
 |---|---|---|---|
 | `source_item_id` | yes | str | non-empty; item in `request.task_id` |
 | `target_item_id` | yes | str | non-empty; item in `request.task_id`; must differ from `source_item_id` |
-| `relation_type` | yes | str | `RELATES_TO`, `DEPENDS_ON`, `REQUIRES`, `CONTRADICTS` |
+| `relation_type` | yes | str | `RELATES_TO`, `DEPENDS_ON`, `REQUIRES`, `CONTRADICTS`, `VERIFIES` |
 | `reason` | yes | str | non-empty after strip, ≤ 2000 chars |
 
 `actor` is **not** a `fields` entry — the gateway injects `request.actor` into
@@ -298,7 +303,7 @@ relationship with the same canonical endpoints and type
 exists in the task; status is `ACTIVE` (revoked relationships cannot change);
 `relationship_version == expected_version` (`VERSION_CONFLICT` otherwise); the
 direction class may not change — symmetric (`RELATES_TO`, `CONTRADICTS`) and
-directed (`DEPENDS_ON`, `REQUIRES`) types are not interchangeable
+directed (`DEPENDS_ON`, `REQUIRES`, `VERIFIES`) types are not interchangeable
 (`INVALID_RELATIONSHIP_CHANGE`); the new type must not duplicate another
 ACTIVE relationship (`DUPLICATE_RELATIONSHIP`). On success
 `relationship_version` increments by 1.
@@ -582,7 +587,7 @@ Success response:
   execution.
 - Relevant error codes: `TASK_NOT_FOUND` (unknown task),
   `INTEGRITY_VIOLATION` (any detected inconsistency), plus the generic
-  request/storage codes in §15.
+  request/storage codes in §16.
 
 ## 10. `rsm_list_tasks` — ListTasksRequest
 
@@ -670,7 +675,7 @@ Field semantics:
   `next_cursor: null`.
 - Relevant error codes: `VALIDATION_ERROR`, `UNKNOWN_FIELD`,
   `UNSUPPORTED_SCHEMA_VERSION`, `REQUEST_TOO_LARGE`, plus the generic
-  storage codes in §15. `TASK_NOT_FOUND` is **not** reachable — the tool
+  storage codes in §16. `TASK_NOT_FOUND` is **not** reachable — the tool
   never resolves a single task.
 
 ## 11. `rsm_analyze_item_graph` — AnalyzeItemGraphRequest
@@ -817,7 +822,7 @@ items. Never mutates, writes no events, records no idempotency entries.
 | `task_id` | yes | str | non-empty | Task to analyze |
 | `requirement_item_ids` | yes | list[str] | non-empty, no duplicates, non-empty strings | Items treated as requirements |
 | `verification_item_ids` | yes | list[str] | non-empty, no duplicates, non-empty strings; disjoint from `requirement_item_ids` | Items treated as verifications |
-| `relation_type` | yes | str | one of `RELATES_TO`, `DEPENDS_ON`, `REQUIRES`, `CONTRADICTS` | Relationship type to evaluate — no default |
+| `relation_type` | yes | str | one of `RELATES_TO`, `DEPENDS_ON`, `REQUIRES`, `CONTRADICTS`, `VERIFIES` | Relationship type to evaluate — no default; caller-chosen, `VERIFIES` is evaluated like any other type here (see §14 for the dedicated completeness analysis) |
 
 No other fields are allowed.
 
@@ -852,7 +857,7 @@ Relevant error codes: `VALIDATION_ERROR` (malformed fields, overlapping
 ID sets, invalid `relation_type`), `UNKNOWN_FIELD`,
 `UNSUPPORTED_SCHEMA_VERSION`, `TASK_NOT_FOUND`, `ITEM_NOT_FOUND` (a
 supplied ID is not an item of the task), `INTEGRITY_VIOLATION`,
-`STORAGE_BUSY`, `STORAGE_ERROR`, `INTERNAL_ERROR` — see §15.
+`STORAGE_BUSY`, `STORAGE_ERROR`, `INTERNAL_ERROR` — see §16.
 
 ## 13. `rsm_analyze_dependency_validity` — AnalyzeDependencyValidityRequest
 
@@ -899,9 +904,74 @@ Response: `schema_version`, `kind: "DEPENDENCY_VALIDITY_ANALYSIS"`,
 
 Relevant error codes: `VALIDATION_ERROR`, `UNKNOWN_FIELD`,
 `UNSUPPORTED_SCHEMA_VERSION`, `TASK_NOT_FOUND`, `INTEGRITY_VIOLATION`,
-`STORAGE_BUSY`, `STORAGE_ERROR`, `INTERNAL_ERROR` — see §15.
+`STORAGE_BUSY`, `STORAGE_ERROR`, `INTERNAL_ERROR` — see §16.
 
-## 14. `rsm_fork_task` — ForkTaskRequest
+## 14. `rsm_analyze_coverage_completeness` — AnalyzeCoverageCompletenessRequest
+
+Read-only coverage completeness analysis: derives the requirement
+inventory from the task's own `REQUIREMENT` items and evaluates their
+structural coverage via `VERIFIES` relationships. Never mutates, writes
+no events, records no idempotency entries. Independent of §12 — that
+analysis evaluates caller-selected item IDs under a caller-chosen
+`relation_type`; this one discovers requirements itself and is fixed to
+`VERIFIES` (VERIFICATION → REQUIREMENT).
+
+| Field | Required | Type | Constraints | Description |
+|---|---|---|---|---|
+| `schema_version` | yes | int | must be `1` | Contract version |
+| `task_id` | yes | str | non-empty | Task to analyze |
+
+No other fields are allowed.
+
+```json
+{"schema_version": 1, "task_id": "<task_id>"}
+```
+
+Semantics:
+
+- Every `REQUIREMENT` item of the task is examined; only **direct ACTIVE**
+  `VERIFIES` relationships with a `VERIFICATION` source and a
+  `REQUIREMENT` target count. REVOKED relationships are invisible. No
+  transitive coverage, no status cascade, no mutation.
+- Each requirement reports exactly one structural `state`:
+  - `COVERED` — at least one linked VERIFICATION has status `CONFIRMED`
+    (and the requirement's own status is assessed).
+  - `UNCOVERED` — the requirement's status is assessed
+    (`ACTIVE`/`UNDER_REVIEW`/`CONFIRMED`) but no `CONFIRMED`
+    verification is linked.
+  - `NOT_APPLICABLE` — the requirement's status is outside the assessed
+    set (e.g. `REJECTED`, `INVALIDATED`, `RESOLVED`); it is counted
+    separately and never inflates `covered`/`uncovered`.
+- `links` report each conforming active edge verbatim:
+  `relationship_id`, `verification_item_id`,
+  `verification_status` (exact item status — `ACTIVE`/`UNDER_REVIEW`
+  count as pending, only `CONFIRMED` counts), `source_item_id`,
+  `target_item_id`.
+- `nonconforming_links` lists ACTIVE `VERIFIES` relationships whose
+  endpoints do not match VERIFICATION → REQUIREMENT (wrong item types
+  or direction) with `reason:
+  NOT_VERIFICATION_TO_REQUIREMENT`. They are reported, never silently
+  dropped, and never count toward coverage.
+- `COVERED` is a structural fact about CONFIRMED verification items and
+  active relationships — **not** a statement about test success,
+  verification quality or requirement fulfillment.
+
+Response: `schema_version`, `kind: "COVERAGE_COMPLETENESS_ANALYSIS"`,
+`task_id`, `relation_type` (`VERIFIES`), `evaluated_at_sequence` (task
+watermark of the same read snapshot), `requirement_count`,
+`assessed_count`, `covered_count`, `uncovered_count`,
+`not_applicable_count`, `state_counts` (per-state requirement counts),
+`requirements` (sorted by `requirement_item_id`; links sorted by
+`(verification_item_id, relationship_id)`), `nonconforming_links`
+(sorted by `relationship_id`), `consistency: "single_read_snapshot"`,
+`contract_versions` (`coverage_completeness_analysis: 1`), `trust`,
+`limitations`.
+
+Relevant error codes: `VALIDATION_ERROR`, `UNKNOWN_FIELD`,
+`UNSUPPORTED_SCHEMA_VERSION`, `TASK_NOT_FOUND`, `INTEGRITY_VIOLATION`,
+`STORAGE_BUSY`, `STORAGE_ERROR`, `INTERNAL_ERROR` — see §16.
+
+## 15. `rsm_fork_task` — ForkTaskRequest
 
 Creates a new, independent task forked from the complete reconstructed state
 of an existing source task. This is a persistent mutation — not a
@@ -971,9 +1041,9 @@ Relevant error codes: `VALIDATION_ERROR` (malformed fields, bad watermark),
 `UNKNOWN_FIELD`, `UNSUPPORTED_SCHEMA_VERSION`, `TASK_NOT_FOUND` (unknown
 `source_task_id`), `IDEMPOTENCY_CONFLICT`, `COMMIT_OUTCOME_UNKNOWN`,
 `POST_COMMIT_RESULT_UNAVAILABLE`, `INTEGRITY_VIOLATION`, `STORAGE_BUSY`,
-`STORAGE_ERROR`, `INTERNAL_ERROR` — see §15.
+`STORAGE_ERROR`, `INTERNAL_ERROR` — see §16.
 
-## 15. Error codes (structured, inside the response — not transport errors)
+## 16. Error codes (structured, inside the response — not transport errors)
 
 | Code | Meaning |
 |---|---|

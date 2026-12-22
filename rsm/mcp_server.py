@@ -6,7 +6,8 @@ zurück. `rsm_create_task` ist die einzige Gateway-Operation ohne
 ChangeRequest-Vertrag; alle anderen Tools bilden den bestehenden
 Context-/ChangeRequest-Pfad oder read-only Diagnoseoperationen ab
 (`rsm_verify_replay`, `rsm_list_tasks`, `rsm_analyze_item_graph`,
-`rsm_analyze_coverage`, `rsm_analyze_dependency_validity`, Phase 10+).
+`rsm_analyze_coverage`, `rsm_analyze_dependency_validity`,
+`rsm_analyze_coverage_completeness`, Phase 10+).
 Keine Fachlogik, keine Storage-Zugriffe,
 keine Zustandsänderungen.
 
@@ -436,6 +437,61 @@ def build_server(
         return gateway.analyze_dependency_validity(request)
 
     @server.tool()
+    def rsm_analyze_coverage_completeness(request: str) -> dict:
+        """Analyzes requirement coverage completeness — read-only.
+
+        `request` is a JSON-serialized
+        AnalyzeCoverageCompletenessRequest document — a single JSON
+        object with `schema_version` (must be 1) and `task_id`
+        (non-empty string). No other fields are allowed; the requirement
+        inventory is derived from the task's own items, not supplied by
+        the caller. Duplicate keys, NaN/Infinity, and non-object roots
+        are rejected.
+
+        The analysis examines every REQUIREMENT item of the task and
+        only direct ACTIVE `VERIFIES` relationships of the form
+        VERIFICATION -> REQUIREMENT. Each requirement reports one of
+        three structural states: `COVERED` (at least one CONFIRMED
+        VERIFICATION is linked), `UNCOVERED` (no confirmed verification
+        linked), or `NOT_APPLICABLE` (the requirement's status is not
+        among the assessed statuses ACTIVE/UNDER_REVIEW/CONFIRMED —
+        e.g. REJECTED, INVALIDATED or RESOLVED). Exact item and
+        relationship IDs and statuses are reported verbatim; REVOKED
+        relationships are invisible and there is no transitive coverage.
+        Requirements whose status makes coverage meaningless are
+        classified `NOT_APPLICABLE` and counted separately.
+
+        `nonconforming_links` lists ACTIVE `VERIFIES` relationships whose
+        endpoints do not match the VERIFICATION -> REQUIREMENT shape —
+        they are reported, never silently dropped.
+
+        The response reports `kind: "COVERAGE_COMPLETENESS_ANALYSIS"`,
+        `task_id`, `relation_type` (`VERIFIES`),
+        `evaluated_at_sequence` (the task watermark of the same read
+        snapshot), requirement/state counts, `state_counts`,
+        `requirements` and `nonconforming_links` entries,
+        `consistency: "single_read_snapshot"`, `contract_versions`, a
+        `trust` block, and `limitations`.
+
+        This is structural analysis only: `COVERED` is a structural fact
+        about CONFIRMED verification items and active relationships — it
+        is not a statement about test success, verification quality or
+        requirement fulfillment. It is independent of
+        `rsm_analyze_coverage`, which evaluates caller-selected item IDs
+        with a caller-chosen relationship type. Read-only: a successful
+        call never mutates tasks, items, evidence, relationships, events
+        or idempotency records, and writes no events. This analysis is
+        not an approval, not a transition prerequisite, and not an
+        execution; it does not constitute approval or authorization.
+
+        The complete request and response contract is available as the
+        read-only MCP resource `rsm://docs/request-contract/v1`. Read it
+        before constructing unfamiliar requests. Reading the resource does
+        not constitute approval or authorization.
+        """
+        return gateway.analyze_coverage_completeness(request)
+
+    @server.tool()
     def rsm_submit_change_request(request: str) -> dict:
         """Validates a proposed change request without executing it.
 
@@ -453,9 +509,10 @@ def build_server(
         CHANGE_RELATIONSHIP{relationship_id,expected_version,relation_type,reason};
         REVOKE_RELATIONSHIP{relationship_id,expected_version,reason};
         TRANSITION_ITEM{item_id,expected_version,target_status,reason[,evidence_refs]}.
-        Enum domains: item_type=FACT/HYPOTHESIS/DECISION/CONSTRAINT/OPEN;
+        Enum domains: item_type=FACT/HYPOTHESIS/DECISION/CONSTRAINT/OPEN/
+        REQUIREMENT/VERIFICATION;
         relation=SUPPORTS/CONTRADICTS/CONTEXT;
-        relation_type=RELATES_TO/DEPENDS_ON/REQUIRES/CONTRADICTS;
+        relation_type=RELATES_TO/DEPENDS_ON/REQUIRES/CONTRADICTS/VERIFIES;
         target_status=ACTIVE/UNDER_REVIEW/CONFIRMED/REJECTED/INVALIDATED/RESOLVED.
         Full contract with examples: docs/rsm-mcp-request-contract.md.
         Duplicate keys, NaN/Infinity, and non-object roots are rejected.
@@ -597,9 +654,11 @@ def main(argv: list[str] | None = None) -> int:
     """
     parser = argparse.ArgumentParser(
         prog="rsm-mcp",
-        description="RSM MCP-Server (stdio). Exponiert genau sieben Tools: "
+        description="RSM MCP-Server (stdio). Exponiert elf Tools: "
         "rsm_create_task, rsm_get_context, rsm_verify_replay, "
-        "rsm_list_tasks, rsm_analyze_item_graph, "
+        "rsm_list_tasks, rsm_analyze_item_graph, rsm_analyze_coverage, "
+        "rsm_analyze_dependency_validity, "
+        "rsm_analyze_coverage_completeness, "
         "rsm_submit_change_request und "
         "rsm_execute_change_request.",
     )
