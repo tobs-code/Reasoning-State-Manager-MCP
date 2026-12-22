@@ -130,7 +130,8 @@ exist, what status they have, and which evidence is attached* — traceably.
 - **Proposals are not approvals.** A transition proposal is read-only advice,
   not a permission.
 - **Approvals are not executions.** `APPROVED_CONSISTENT` means the handoff
-  documents are structurally consistent — it is not authorization.
+  documents are structurally consistent — it is not authorization, grants
+  no permission, and does not substitute for an external approval process.
 - **Agents propose; the core decides.** External agents cannot bypass core
   validation.
 - **No implicit cascades.** No automatic conflict resolution, no hidden status
@@ -509,7 +510,9 @@ retrying the identical request replays the stored result instead of
 creating a second task. On
 `COMMIT_OUTCOME_UNKNOWN` (`executed: null`), retry with the same key — never
 a new one. Approval consistency (`APPROVED_CONSISTENT`) is structural
-consistency of handoff documents, not authentication or authorization. No MCP
+consistency of handoff documents — it is not authentication or
+authorization, grants no permission by itself, and does not substitute
+for an external approval process. No MCP
 tool produces `ActionProposal`/`Approval` documents: the optional `handoff`
 field can only be supplied with documents produced by an external policy /
 simulation flow or a trusted human process — an agent must not fabricate
@@ -533,8 +536,8 @@ repository root as the working directory, using an interpreter that has
 
 - **`ModuleNotFoundError: No module named 'rsm'`** — `cwd` is not the
   repository root, or the server was started from another directory.
-- **`RuntimeError: ... MCP-SDK ist nicht installiert`** — the `mcp` package
-  is missing in the interpreter named by `command`; run
+- **`RuntimeError: ... The optional MCP SDK is not installed`** — the `mcp`
+  package is missing in the interpreter named by `command`; run
   `pip install -r requirements-mcp.txt` with that interpreter.
 - **Server starts but tools never appear** — restart the server via
   **MCP: List Servers** and confirm the trust/start prompt was accepted;
@@ -543,7 +546,7 @@ repository root as the working directory, using an interpreter that has
   root (`python -m rsm.mcp_server --db state.sqlite`); argparse and import
   errors print to stderr. An unusable `--db` path (missing parent directory,
   a directory instead of a file, or a non-SQLite file) is reported as
-  `rsm-mcp: Datenbank konnte nicht geöffnet werden (--db '...'): <cause>`
+  `rsm-mcp: could not open database (--db '...'): <cause>`
   on stderr with exit code 2 — no MCP session is started and no traceback
   is printed. The server never creates missing parent directories.
 - **Connection drops or garbled responses** — MCP stdio uses stdout as the
@@ -584,7 +587,7 @@ speculative feature expansion.
 - [MCP Execute Integration](docs/rsm-mcp-execute-integration.md) — MCP adapter
   contract and verification notes
 - [MCP Request Contract](docs/rsm-mcp-request-contract.md) — authoritative
-  request schemas and JSON examples for all ten MCP tools
+  request schemas and JSON examples for all eleven MCP tools
 - `AGENTS.MD` — binding architecture principles and working rules for
   contributors/agents
 - `docs/rsm-phase-*-draft.md`, `docs/rsm-phase-*-final.md` — historical phase

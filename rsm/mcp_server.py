@@ -62,8 +62,8 @@ def build_server(
         from mcp.server.fastmcp import FastMCP
     except ImportError as exc:
         raise RuntimeError(
-            "Das optionale MCP-SDK ist nicht installiert. "
-            "Installation: pip install -r requirements-mcp.txt"
+            "The optional MCP SDK is not installed. "
+            "Install it with: pip install -r requirements-mcp.txt"
         ) from exc
 
     from rsm.agent import AgentGateway
@@ -680,7 +680,7 @@ def main(argv: list[str] | None = None) -> int:
         store = SQLiteStore(args.db)
     except (sqlite3.Error, StorageError) as exc:
         print(
-            f"rsm-mcp: Datenbank konnte nicht geöffnet werden "
+            f"rsm-mcp: could not open database "
             f"(--db {args.db!r}): {exc}",
             file=sys.stderr,
         )
