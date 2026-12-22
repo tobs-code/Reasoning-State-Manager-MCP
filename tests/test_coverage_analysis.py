@@ -324,7 +324,7 @@ class CoverageAnalysisCoreTests(unittest.TestCase):
     def test_invalid_relation_type_rejected(self):
         req = self._item("req")
         ver = self._item("ver")
-        for bad in ("VERIFIES", "COVERS", "", "DEPENDS_ON ", None, 1):
+        for bad in ("COVERS", "VERIFIESX", "", "DEPENDS_ON ", None, 1):
             with self.subTest(relation_type=bad):
                 with self.assertRaises(ValidationError):
                     self._analyze([req], [ver], bad)
@@ -514,7 +514,7 @@ class CoverageAnalysisCoreTests(unittest.TestCase):
                 relation_type="DEPENDS_ON",
             )
         with self.assertRaises(ValidationError):
-            self._analyze([req], [ver], "VERIFIES")
+            self._analyze([req], [ver], "COVERS")
 
         self.assertEqual(self._state_dump(), before)
         replay_after = self.rsm.verify_replay(self.task_id)

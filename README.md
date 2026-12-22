@@ -191,9 +191,11 @@ Trust boundaries:
 
 **State management**
 
-- Tasks, items (`FACT`, `HYPOTHESIS`, `DECISION`, `CONSTRAINT`, `OPEN`),
+- Tasks, items (`FACT`, `HYPOTHESIS`, `DECISION`, `CONSTRAINT`, `OPEN`,
+  `REQUIREMENT`, `VERIFICATION`),
   evidence, evidence links (`SUPPORTS` / `CONTRADICTS` / `CONTEXT`), and typed
-  relationships (`RELATES_TO`, `DEPENDS_ON`, `REQUIRES`, `CONTRADICTS`)
+  relationships (`RELATES_TO`, `DEPENDS_ON`, `REQUIRES`, `CONTRADICTS`,
+  `VERIFIES`)
 - Defined status transitions with optimistic version checks and mandatory
   reasons/evidence
 - Idempotent mutations keyed by `(operation, idempotency_key)` with canonical
@@ -220,6 +222,11 @@ Trust boundaries:
   relationships between explicitly supplied requirement and verification item
   IDs for an explicitly chosen relationship type; no role inference, item
   status evaluation, or transitive coverage
+- Coverage completeness analysis (`analyze_coverage_completeness`):
+  read-only, task-scoped inventory of all `REQUIREMENT` items and their
+  coverage by `CONFIRMED` `VERIFICATION` items via directed `VERIFIES`
+  relationships (`VERIFICATION → REQUIREMENT`); non-conforming `VERIFIES`
+  links are reported separately, no transitive coverage
 - Dependency validity analysis (`analyze_dependency_validity`): read-only
   status evaluation of direct active `REQUIRES` prerequisites of `DECISION`
   items; exact prerequisite status is preserved, no mutation or transitive
@@ -557,6 +564,10 @@ speculative feature expansion.
   — step-by-step implementation record, audits, and deviations
 - [Coverage Analysis](docs/rsm-coverage-analysis-spec.md) — read-only
   structural coverage semantics and Gateway request/response contract
+- [Coverage Completeness](docs/rsm-coverage-completeness-spec.md) — read-only
+  task-wide requirement/verification inventory via `REQUIREMENT`,
+  `VERIFICATION` item types and the directed `VERIFIES` relationship type,
+  including schema migration semantics
 - [Dependency Validity Analysis](docs/rsm-dependency-validity-spec.md) —
   read-only status evaluation of active direct `REQUIRES` prerequisites of
   `DECISION` items

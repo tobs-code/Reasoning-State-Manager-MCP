@@ -4319,7 +4319,7 @@ class AnalyzeCoverageGatewayTests(AgentGatewayBase):
                     (requirement_ids, verification_ids),
                 )
 
-        for relation_type in ("VERIFIES", "depends_on", "", "DEPENDS_ON ", None, 1):
+        for relation_type in ("VERIFIESX", "depends_on", "", "DEPENDS_ON ", None, 1):
             with self.subTest(relation_type=relation_type):
                 result = self.gw.analyze_coverage(
                     self._coverage_request(

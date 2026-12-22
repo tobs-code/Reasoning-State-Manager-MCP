@@ -38,6 +38,20 @@ TRANSITIONS: dict[str, frozenset[tuple[str, str]]] = {
         (ItemStatus.UNDER_REVIEW, ItemStatus.ACTIVE),
         (ItemStatus.RESOLVED, ItemStatus.ACTIVE),
     }),
+    ItemType.REQUIREMENT: frozenset({
+        (ItemStatus.ACTIVE, ItemStatus.UNDER_REVIEW),
+        (ItemStatus.UNDER_REVIEW, ItemStatus.CONFIRMED),
+        (ItemStatus.UNDER_REVIEW, ItemStatus.REJECTED),
+        (ItemStatus.UNDER_REVIEW, ItemStatus.ACTIVE),
+        (ItemStatus.CONFIRMED, ItemStatus.INVALIDATED),
+    }),
+    ItemType.VERIFICATION: frozenset({
+        (ItemStatus.ACTIVE, ItemStatus.UNDER_REVIEW),
+        (ItemStatus.UNDER_REVIEW, ItemStatus.CONFIRMED),
+        (ItemStatus.UNDER_REVIEW, ItemStatus.REJECTED),
+        (ItemStatus.UNDER_REVIEW, ItemStatus.ACTIVE),
+        (ItemStatus.CONFIRMED, ItemStatus.INVALIDATED),
+    }),
 }
 
 FINAL_REQUIRING_SUPPORT = frozenset({

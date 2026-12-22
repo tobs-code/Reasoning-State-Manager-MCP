@@ -11,6 +11,8 @@ class ItemType(StrEnum):
     DECISION = "DECISION"
     CONSTRAINT = "CONSTRAINT"
     OPEN = "OPEN"
+    REQUIREMENT = "REQUIREMENT"
+    VERIFICATION = "VERIFICATION"
 
 
 class ItemStatus(StrEnum):
@@ -33,6 +35,7 @@ class RelationshipType(StrEnum):
     DEPENDS_ON = "DEPENDS_ON"
     REQUIRES = "REQUIRES"
     CONTRADICTS = "CONTRADICTS"
+    VERIFIES = "VERIFIES"
 
 
 class CoverageStatus(StrEnum):
@@ -281,6 +284,84 @@ class DependencyValidityReport(NamedTuple):
     relation_type: RelationshipType
     evaluated_at_sequence: int
     decisions: tuple[DecisionDependencyValidity, ...]
+
+
+# ---------------------------------------------------------------------------
+# Coverage Completeness Analysis
+# ---------------------------------------------------------------------------
+
+
+class RequirementCoverageState(StrEnum):
+    """Struktureller Coverage-Zustand eines REQUIREMENT-Items."""
+    COVERED = "COVERED"
+    UNCOVERED = "UNCOVERED"
+    NOT_APPLICABLE = "NOT_APPLICABLE"
+
+
+class NonconformingVerifiesReason(StrEnum):
+    """Grund, warum eine aktive VERIFIES-Edge nicht konform ist."""
+    NOT_VERIFICATION_TO_REQUIREMENT = "NOT_VERIFICATION_TO_REQUIREMENT"
+
+
+@dataclass(frozen=True)
+class CoverageVerificationLink:
+    """Aktive, konforme VERIFIES-Edge (VERIFICATION -> REQUIREMENT).
+
+    ``verification_status`` ist der exakte ItemStatus der Verification; die
+    Coverage-Wirkung ist daraus abgeleitet (CONFIRMED = zählt,
+    ACTIVE/UNDER_REVIEW = pending, übrige = nicht zählend).
+    """
+    relationship_id: str
+    verification_item_id: str
+    verification_status: ItemStatus
+    source_item_id: str
+    target_item_id: str
+
+
+@dataclass(frozen=True)
+class NonconformingVerifiesLink:
+    """Aktive VERIFIES-Edge ohne VERIFICATION -> REQUIREMENT-Endpoint-Muster.
+
+    ``source_item_type``/``target_item_type`` sind ItemType-Enums (nach
+    Integritätsprüfung auf ``_ITEM_TYPE_VALUES``).
+    """
+    relationship_id: str
+    source_item_id: str
+    target_item_id: str
+    source_item_type: ItemType
+    target_item_type: ItemType
+    reason: NonconformingVerifiesReason
+
+
+@dataclass(frozen=True)
+class RequirementCoverageEntry:
+    """Inventar- und Coverage-Eintrag eines REQUIREMENT-Items."""
+    requirement_item_id: str
+    requirement_status: ItemStatus
+    state: RequirementCoverageState
+    links: tuple[CoverageVerificationLink, ...]
+
+
+class CoverageCompletenessReport(NamedTuple):
+    """Read-only Ergebnis der Coverage Completeness Analysis.
+
+    Das Inventar umfasst ausschließlich registrierte REQUIREMENT-Items des
+    Tasks; eine Aussage über nicht registrierte, externe Anforderungen ist
+    nicht möglich. ``COVERED`` bedeutet „bestätigte Verifikations-Verknüpfung
+    existiert" — keine Aussage über fachliche Erfüllung oder Wahrheit.
+    ``evaluated_at_sequence`` stammt aus demselben Read-Snapshot wie die
+    ausgewerteten Daten.
+    """
+    task_id: str
+    relation_type: RelationshipType
+    evaluated_at_sequence: int
+    requirement_count: int
+    assessed_count: int
+    covered_count: int
+    uncovered_count: int
+    not_applicable_count: int
+    requirements: tuple[RequirementCoverageEntry, ...]
+    nonconforming_links: tuple[NonconformingVerifiesLink, ...]
 
 
 @dataclass(frozen=True)

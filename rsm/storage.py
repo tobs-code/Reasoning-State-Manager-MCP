@@ -15,6 +15,75 @@ from .errors import StorageBusy, StorageError
 # opened while its trigger set is being replaced.
 _INITIALIZE_LOCK = threading.RLock()
 
+# Schema-Versionen: 0 = Legacy (CHECK-Listen ohne REQUIREMENT/VERIFICATION/
+# VERIFIES), 1 = aktuelles Schema. ``PRAGMA user_version`` wird innerhalb
+# der Migrations-Transaktion gesetzt und ist damit atomar mit dem Rebuild.
+_SCHEMA_VERSION = 1
+
+# Atomare Tabellen-Rebuilds für die Migration 0 -> 1, pro Tabelle gekapselt.
+# SQLite kann CHECK-Constraints nicht verändern; vorhandene Tabellen werden
+# neu angelegt, Daten übernommen, umbenannt und Indizes neu erstellt. Die
+# FK-Klauseln und ``UNIQUE(item_id, task_id)`` bleiben wortgleich, damit
+# ``_validate_fork_schema`` und die Child-Tabellen (``item_evidence``,
+# ``relationships``) weiterhin gültige Parent-Keys vorfinden. Sehr alte
+# Bestands-DBs können einzelne Tabellen (z. B. ``relationships``) noch nicht
+# besitzen — der Rebuild läuft daher nur für tatsächlich vorhandene Tabellen.
+_MIGRATION_ITEMS_DDL = (
+    """CREATE TABLE items_new (
+    item_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    item_type TEXT NOT NULL CHECK (item_type IN ('FACT', 'HYPOTHESIS', 'DECISION', 'CONSTRAINT', 'OPEN', 'REQUIREMENT', 'VERIFICATION')),
+    status TEXT NOT NULL CHECK (status IN ('ACTIVE', 'UNDER_REVIEW', 'CONFIRMED', 'REJECTED', 'INVALIDATED', 'RESOLVED')),
+    content TEXT NOT NULL,
+    content_revision INTEGER NOT NULL DEFAULT 1 CHECK (content_revision = 1),
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
+    UNIQUE (item_id, task_id),
+    FOREIGN KEY (task_id) REFERENCES tasks(task_id)
+)""",
+    "INSERT INTO items_new SELECT * FROM items",
+    "DROP TABLE items",
+    "ALTER TABLE items_new RENAME TO items",
+    "CREATE INDEX idx_items_task_status ON items(task_id, status)",
+)
+
+_MIGRATION_RELATIONSHIPS_DDL = (
+    """CREATE TABLE relationships_new (
+    relationship_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    source_item_id TEXT NOT NULL,
+    source_item_task_id TEXT NOT NULL,
+    target_item_id TEXT NOT NULL,
+    target_item_task_id TEXT NOT NULL,
+    relation_type TEXT NOT NULL CHECK (relation_type IN ('RELATES_TO', 'DEPENDS_ON', 'REQUIRES', 'CONTRADICTS', 'VERIFIES')),
+    status TEXT NOT NULL CHECK (status IN ('ACTIVE', 'REVOKED')),
+    relationship_version INTEGER NOT NULL CHECK (relationship_version >= 1),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    created_by TEXT NOT NULL CHECK (length(created_by) BETWEEN 1 AND 128),
+    revoked_at TEXT,
+    revoked_reason TEXT,
+    CHECK (task_id = source_item_task_id),
+    CHECK (task_id = target_item_task_id),
+    CHECK (source_item_id <> target_item_id),
+    CHECK (relation_type NOT IN ('RELATES_TO', 'CONTRADICTS') OR source_item_id < target_item_id),
+    CHECK ((status = 'ACTIVE' AND revoked_at IS NULL AND revoked_reason IS NULL)
+        OR (status = 'REVOKED' AND revoked_at IS NOT NULL AND length(revoked_reason) BETWEEN 1 AND 2000)),
+    FOREIGN KEY (task_id) REFERENCES tasks(task_id),
+    FOREIGN KEY (source_item_id, source_item_task_id) REFERENCES items(item_id, task_id),
+    FOREIGN KEY (target_item_id, target_item_task_id) REFERENCES items(item_id, task_id)
+)""",
+    "INSERT INTO relationships_new SELECT * FROM relationships",
+    "DROP TABLE relationships",
+    "ALTER TABLE relationships_new RENAME TO relationships",
+    "CREATE INDEX idx_relationships_task ON relationships(task_id, status, relation_type)",
+    "CREATE INDEX idx_relationships_source ON relationships(task_id, source_item_id, status)",
+    "CREATE INDEX idx_relationships_target ON relationships(task_id, target_item_id, status)",
+    "CREATE UNIQUE INDEX relationships_active_identity ON relationships(task_id, source_item_id, target_item_id, relation_type) WHERE status = 'ACTIVE'",
+)
+
 
 SCHEMA = """
 PRAGMA foreign_keys = ON;
@@ -31,7 +100,7 @@ CREATE TABLE IF NOT EXISTS tasks (
 CREATE TABLE IF NOT EXISTS items (
     item_id TEXT PRIMARY KEY,
     task_id TEXT NOT NULL,
-    item_type TEXT NOT NULL CHECK (item_type IN ('FACT', 'HYPOTHESIS', 'DECISION', 'CONSTRAINT', 'OPEN')),
+    item_type TEXT NOT NULL CHECK (item_type IN ('FACT', 'HYPOTHESIS', 'DECISION', 'CONSTRAINT', 'OPEN', 'REQUIREMENT', 'VERIFICATION')),
     status TEXT NOT NULL CHECK (status IN ('ACTIVE', 'UNDER_REVIEW', 'CONFIRMED', 'REJECTED', 'INVALIDATED', 'RESOLVED')),
     content TEXT NOT NULL,
     content_revision INTEGER NOT NULL DEFAULT 1 CHECK (content_revision = 1),
@@ -78,7 +147,7 @@ CREATE TABLE IF NOT EXISTS relationships (
     source_item_task_id TEXT NOT NULL,
     target_item_id TEXT NOT NULL,
     target_item_task_id TEXT NOT NULL,
-    relation_type TEXT NOT NULL CHECK (relation_type IN ('RELATES_TO', 'DEPENDS_ON', 'REQUIRES', 'CONTRADICTS')),
+    relation_type TEXT NOT NULL CHECK (relation_type IN ('RELATES_TO', 'DEPENDS_ON', 'REQUIRES', 'CONTRADICTS', 'VERIFIES')),
     status TEXT NOT NULL CHECK (status IN ('ACTIVE', 'REVOKED')),
     relationship_version INTEGER NOT NULL CHECK (relationship_version >= 1),
     created_at TEXT NOT NULL,
@@ -306,24 +375,121 @@ class SQLiteStore:
     def initialize(self) -> None:
         try:
             with _INITIALIZE_LOCK:
-                self.connection.execute("BEGIN IMMEDIATE")
-                statement = ""
-                for line in SCHEMA.splitlines(keepends=True):
-                    statement += line
-                    if sqlite3.complete_statement(statement):
-                        if statement.strip():
-                            self.connection.execute(statement)
-                        statement = ""
-                if statement.strip():
-                    self.connection.execute(statement)
-                self._validate_fork_schema(self.connection)
-                self.connection.execute("COMMIT")
+                self._initialize()
         except sqlite3.Error as exc:
             self._rollback_quietly()
             raise StorageError(str(exc)) from exc
         except Exception:
             self._rollback_quietly()
             raise
+
+    def _initialize(self) -> None:
+        version = int(
+            self.connection.execute("PRAGMA user_version").fetchone()[0]
+        )
+        if version > _SCHEMA_VERSION:
+            raise StorageError(f"unsupported schema version: {version}")
+        legacy = version == 0 and self._has_table("items")
+        if legacy:
+            self._migrate_legacy()
+        self.connection.execute("BEGIN IMMEDIATE")
+        statement = ""
+        for line in SCHEMA.splitlines(keepends=True):
+            statement += line
+            if sqlite3.complete_statement(statement):
+                if statement.strip():
+                    self.connection.execute(statement)
+                statement = ""
+        if statement.strip():
+            self.connection.execute(statement)
+        self._validate_fork_schema(self.connection)
+        self.connection.execute("COMMIT")
+        if not legacy:
+            # Frische Datenbank: SCHEMA enthält bereits das Zielschema.
+            self.connection.execute(
+                f"PRAGMA user_version = {_SCHEMA_VERSION}"
+            )
+
+    def _has_table(self, name: str) -> bool:
+        row = self.connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (name,),
+        ).fetchone()
+        return row is not None
+
+    def _migrate_legacy(self) -> None:
+        """Atomarer Rebuild von ``items``/``relationships`` (user_version 0 -> 1).
+
+        ``PRAGMA foreign_keys`` ist verbindungsbezogen und in einer
+        Transaktion nichtänderbar — daher wird es vor ``BEGIN IMMEDIATE``
+        deaktiviert und im ``finally`` garantiert wiederhergestellt.
+        ``user_version`` wird innerhalb derselben Transaktion gelesen und
+        gesetzt; ``BEGIN IMMEDIATE`` serialisiert den Ablauf auch
+        prozessübergreifend, sodass ein parallel initialisierender Prozess
+        den bereits migrierten Stand erkennt.
+
+        ``PRAGMA legacy_alter_table`` ist verbindungsbezogen und in einer
+        Transaktion nicht änderbar — es wird daher ebenfalls vor
+        ``BEGIN IMMEDIATE`` gesetzt. Ohne diese Einstellung parsiert
+        ``ALTER TABLE ... RENAME`` abhängige Schema-Objekte neu; die
+        Trigger auf ``events`` referenzieren ``items``/``relationships``
+        namentlich und schlagen fehl, solange die alte Tabelle gedroppt und
+        die neue noch nicht umbenannt ist. Der Legacy-Modus unterbindet
+        das Umschreiben von Referenzen — hier nicht nötig, da die
+        Tabellennamen identisch bleiben.
+        """
+        conn = self.connection
+        conn.execute("PRAGMA foreign_keys = OFF")
+        previous_legacy_alter_table = int(
+            conn.execute("PRAGMA legacy_alter_table").fetchone()[0]
+        )
+        conn.execute("PRAGMA legacy_alter_table = ON")
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                version = int(
+                    conn.execute("PRAGMA user_version").fetchone()[0]
+                )
+                if version == _SCHEMA_VERSION:
+                    # Ein anderer Prozess hat die Migration bereits
+                    # committed; der Schreibpfad ist damit abgeschlossen.
+                    conn.execute("COMMIT")
+                    return
+                if version > _SCHEMA_VERSION:
+                    raise StorageError(
+                        f"unsupported schema version: {version}"
+                    )
+                # Rebuild nur für tatsächlich vorhandene Tabellen; sehr
+                # alte Bestände können z. B. ``relationships`` noch nicht
+                # besitzen — die fehlende Tabelle entsteht schema
+                # run mit dem aktuellen CHECK.
+                for table, ddl in (
+                    ("items", _MIGRATION_ITEMS_DDL),
+                    ("relationships", _MIGRATION_RELATIONSHIPS_DDL),
+                ):
+                    if self._has_table(table):
+                        for statement in ddl:
+                            conn.execute(statement)
+                violations = conn.execute(
+                    "PRAGMA foreign_key_check"
+                ).fetchall()
+                if violations:
+                    raise StorageError(
+                        "foreign_key_check failed during schema migration"
+                    )
+                conn.execute(
+                    f"PRAGMA user_version = {_SCHEMA_VERSION}"
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                self._rollback_quietly()
+                raise
+        finally:
+            conn.execute(
+                "PRAGMA legacy_alter_table = "
+                f"{previous_legacy_alter_table}"
+            )
+            conn.execute("PRAGMA foreign_keys = ON")
 
     @staticmethod
     def _has_unique_key(

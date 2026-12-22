@@ -29,12 +29,15 @@ from .errors import (
 from .models import (AnalysisResult, ContextEvent, ContextEvidence, ContextHistory, ContextItem,
                      ContextItemEvidence, ContextObject, ContextProvenance,
                      ContextRelationship, ContextSnapshot, ContextTask,
-                     ConflictReport, CoverageLink, CoverageReport, CoverageStatus,
+                     ConflictReport, CoverageCompletenessReport, CoverageLink,
+                     CoverageReport, CoverageStatus, CoverageVerificationLink,
                      DecisionDependencyState, DecisionDependencyValidity, DependencyResult,
                      DependencyValidityReport, ForkLinkMapping, ForkProvenance,
                      GraphAnalysisResult, HistoricalContextObject, ImpactResult, ItemStatus, ItemType,
+                     NonconformingVerifiesLink, NonconformingVerifiesReason,
                      PrerequisiteAssessment,
-                     RelationshipType, ReplayRecord, ReplayResult, RequirementCoverage, Snapshot,
+                     RelationshipType, ReplayRecord, ReplayResult, RequirementCoverage,
+                     RequirementCoverageEntry, RequirementCoverageState, Snapshot,
                      TaskListPage, TransitionProposal)
 from .transitions import FINAL_REQUIRING_SUPPORT, validate_transition
 from .traversal import traverse_detailed
@@ -154,6 +157,8 @@ def _new_id() -> str:
 
 
 def _impact_candidate(item_id: str, relationship: dict[str, Any]) -> dict[str, Any] | None:
+    if relationship["relation_type"] not in _TRAVERSABLE_RELATION_TYPES:
+        return None
     relation_type = relationship["relation_type"]
     if relation_type in {"DEPENDS_ON", "REQUIRES"}:
         if relationship["target_item_id"] != item_id:
@@ -177,6 +182,8 @@ def _analysis_adjacency(relationships: Iterable[dict[str, Any]], analysis: str) 
         if relationship["status"] != "ACTIVE":
             continue
         relation_type = relationship["relation_type"]
+        if relation_type not in _TRAVERSABLE_RELATION_TYPES:
+            continue
         source_id, target_id = relationship["source_item_id"], relationship["target_item_id"]
         relationship_id = relationship["relationship_id"]
         if analysis == "dependencies":
@@ -223,8 +230,21 @@ def _coverage_ids(values: Any, field: str) -> tuple[str, ...]:
     return tuple(sorted(normalized))
 
 
-_ANALYSIS_RELATION_TYPES = {"RELATES_TO", "DEPENDS_ON", "REQUIRES", "CONTRADICTS"}
+# Integritätsvalidierung akzeptiert jeden gültigen RelationshipType;
+# die Traversierungsmengen sind bewusst enger gefasst.
+_ANALYSIS_RELATION_TYPES = frozenset(rel_type.value for rel_type in RelationshipType)
 _ANALYSIS_SYMMETRIC_TYPES = {"RELATES_TO", "CONTRADICTS"}
+# Relationship-Typen mit generischer Graph-Semantik. VERIFIES ist gültig und
+# integrations-akzeptiert, wird aber in DEPENDENCIES/IMPACT nicht
+# traversiert und ist kein Impact-Kandidat (Coverage Completeness wertet es
+# gezielt aus).
+_TRAVERSABLE_RELATION_TYPES = frozenset({"RELATES_TO", "DEPENDS_ON", "REQUIRES", "CONTRADICTS"})
+# Requirement-Status, die einer Coverage-Bewertung unterliegen.
+_ASSESSED_REQUIREMENT_STATUSES = frozenset({
+    ItemStatus.ACTIVE,
+    ItemStatus.UNDER_REVIEW,
+    ItemStatus.CONFIRMED,
+})
 _ANALYSIS_RELATIONSHIP_FIELDS = (
     "relationship_id", "task_id", "source_item_id", "source_item_task_id",
     "target_item_id", "target_item_task_id", "relation_type", "status",
@@ -920,6 +940,153 @@ class ReasoningStateManager:
             verification_item_ids=verifications,
             evaluated_at_sequence=evaluated_at_sequence,
             requirements=tuple(requirement_results),
+        )
+
+    def analyze_coverage_completeness(self, *, task_id: str) -> CoverageCompletenessReport:
+        """Read-only Coverage-Vollständigkeitsanalyse eines Tasks.
+
+        Ermittelt das REQUIREMENT-Inventar selbstständig aus allen
+        REQUIREMENT-Items des Tasks und prüft direkte aktive VERIFIES-
+        Relationships (VERIFICATION -> REQUIREMENT). Nur CONFIRMED-
+        Verifications zählen als abgeschlossene Coverage; ACTIVE und
+        UNDER_REVIEW bleiben als sichtbare pending Links ausgewiesen.
+        Keine Caller-IDs, keine Events, keine Mutation.
+        """
+        with self.store._read_transaction() as conn:
+            task = self._task(conn, task_id)
+            evaluated_at_sequence = task["last_event_seq"]
+            item_rows = conn.execute(
+                "SELECT item_id, item_type, status FROM items WHERE task_id = ? ORDER BY item_id",
+                (task_id,),
+            ).fetchall()
+            rows = conn.execute(
+                "SELECT * FROM relationships WHERE task_id = ? ORDER BY relationship_id",
+                (task_id,),
+            ).fetchall()
+        items: dict[str, tuple[str, ItemStatus]] = {}
+        for row in item_rows:
+            item_id = row["item_id"]
+            item_type = row["item_type"]
+            raw_status = row["status"]
+            if item_type not in _ITEM_TYPE_VALUES:
+                raise IntegrityViolation("unknown item type")
+            if raw_status not in _ITEM_STATUS_VALUES:
+                raise IntegrityViolation("unknown item status")
+            if item_id in items:
+                raise IntegrityViolation("duplicate item id")
+            items[item_id] = (item_type, ItemStatus(raw_status))
+        relationships = [self._relationship(row) for row in rows]
+        _validate_analysis_relationships(task_id, set(items), relationships)
+        # Wie in analyze_coverage: die Analyse liest die aktuelle
+        # Projektion; der Unique-Index garantiert eindeutige aktive
+        # Identitäten. Korruptte Duplikate werden nicht stillschweigend
+        # dedupliziert.
+        active_identities: set[tuple[str, str, str]] = set()
+        for relationship in relationships:
+            if relationship["status"] != "ACTIVE":
+                continue
+            identity = (
+                relationship["source_item_id"],
+                relationship["target_item_id"],
+                relationship["relation_type"],
+            )
+            if identity in active_identities:
+                raise IntegrityViolation(
+                    "duplicate active relationship identity"
+                )
+            active_identities.add(identity)
+
+        links_by_requirement: dict[str, list[CoverageVerificationLink]] = {}
+        nonconforming: list[NonconformingVerifiesLink] = []
+        verifies_type = RelationshipType.VERIFIES.value
+        for relationship in relationships:
+            if (
+                relationship["status"] != "ACTIVE"
+                or relationship["relation_type"] != verifies_type
+            ):
+                continue
+            source_id = relationship["source_item_id"]
+            target_id = relationship["target_item_id"]
+            source_type, source_status = items[source_id]
+            target_type, _target_status = items[target_id]
+            if (
+                source_type == ItemType.VERIFICATION.value
+                and target_type == ItemType.REQUIREMENT.value
+            ):
+                links_by_requirement.setdefault(target_id, []).append(
+                    CoverageVerificationLink(
+                        relationship_id=relationship["relationship_id"],
+                        verification_item_id=source_id,
+                        verification_status=source_status,
+                        source_item_id=source_id,
+                        target_item_id=target_id,
+                    )
+                )
+            else:
+                nonconforming.append(
+                    NonconformingVerifiesLink(
+                        relationship_id=relationship["relationship_id"],
+                        source_item_id=source_id,
+                        target_item_id=target_id,
+                        source_item_type=ItemType(source_type),
+                        target_item_type=ItemType(target_type),
+                        reason=NonconformingVerifiesReason.NOT_VERIFICATION_TO_REQUIREMENT,
+                    )
+                )
+
+        requirement_results: list[RequirementCoverageEntry] = []
+        assessed_count = 0
+        covered_count = 0
+        uncovered_count = 0
+        not_applicable_count = 0
+        for item_id in sorted(items):
+            item_type, item_status = items[item_id]
+            if item_type != ItemType.REQUIREMENT.value:
+                continue
+            links = tuple(
+                sorted(
+                    links_by_requirement.get(item_id, ()),
+                    key=lambda link: (
+                        link.verification_item_id,
+                        link.relationship_id,
+                    ),
+                )
+            )
+            if item_status in _ASSESSED_REQUIREMENT_STATUSES:
+                assessed_count += 1
+                if any(
+                    link.verification_status == ItemStatus.CONFIRMED
+                    for link in links
+                ):
+                    state = RequirementCoverageState.COVERED
+                    covered_count += 1
+                else:
+                    state = RequirementCoverageState.UNCOVERED
+                    uncovered_count += 1
+            else:
+                state = RequirementCoverageState.NOT_APPLICABLE
+                not_applicable_count += 1
+            requirement_results.append(
+                RequirementCoverageEntry(
+                    requirement_item_id=item_id,
+                    requirement_status=item_status,
+                    state=state,
+                    links=links,
+                )
+            )
+        return CoverageCompletenessReport(
+            task_id=task_id,
+            relation_type=RelationshipType.VERIFIES,
+            evaluated_at_sequence=evaluated_at_sequence,
+            requirement_count=len(requirement_results),
+            assessed_count=assessed_count,
+            covered_count=covered_count,
+            uncovered_count=uncovered_count,
+            not_applicable_count=not_applicable_count,
+            requirements=tuple(requirement_results),
+            nonconforming_links=tuple(
+                sorted(nonconforming, key=lambda link: link.relationship_id)
+            ),
         )
 
     def analyze_dependency_validity(self, *, task_id: str) -> DependencyValidityReport:
