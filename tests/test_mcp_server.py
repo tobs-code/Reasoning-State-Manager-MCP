@@ -124,11 +124,13 @@ class MCPServerTests(unittest.TestCase):
 
     # -- tests -----------------------------------------------------------
 
-    def test_tool_inventory_exactly_eight(self):
+    def test_tool_inventory_exactly_ten(self):
         tools = asyncio.run(self.server.list_tools())
         self.assertEqual(
             sorted(t.name for t in tools),
             [
+                "rsm_analyze_coverage",
+                "rsm_analyze_dependency_validity",
                 "rsm_analyze_item_graph",
                 "rsm_create_task",
                 "rsm_execute_change_request",
@@ -162,6 +164,8 @@ class MCPServerTests(unittest.TestCase):
         self.assertEqual(
             set(tools),
             {
+                "rsm_analyze_coverage",
+                "rsm_analyze_dependency_validity",
                 "rsm_analyze_item_graph",
                 "rsm_create_task",
                 "rsm_fork_task",
@@ -286,6 +290,36 @@ class MCPServerTests(unittest.TestCase):
         self.assertIn("task_id", frk)
         self.assertIn("no additional authorization", frk)
 
+        cov = " ".join(tools["rsm_analyze_coverage"].description.lower().split())
+        self.assertIn("read-only", cov)
+        self.assertIn("requirement_item_ids", cov)
+        self.assertIn("verification_item_ids", cov)
+        self.assertIn("relation_type", cov)
+        self.assertIn("direct", cov)
+        self.assertIn("active", cov)
+        self.assertIn("no transitive", cov)
+        self.assertIn("no role inference", cov)
+        self.assertIn("covered", cov)
+        self.assertIn("uncovered", cov)
+        self.assertIn("not", cov)  # "not a ..." / "no statement about truth"
+        self.assertIn("does not constitute approval or authorization", cov)
+
+        dv = " ".join(
+            tools["rsm_analyze_dependency_validity"].description.lower().split()
+        )
+        self.assertIn("read-only", dv)
+        self.assertIn("decision", dv)
+        self.assertIn("requires", dv)
+        self.assertIn("active", dv)
+        self.assertIn("no_active_prerequisites", dv)
+        self.assertIn("all_prerequisites_active", dv)
+        self.assertIn("has_non_active_prerequisite", dv)
+        self.assertIn("prerequisite_status", dv)
+        self.assertIn("verbatim", dv)
+        self.assertIn("not automatically invalid", dv)
+        self.assertIn("no automatic status change", dv)
+        self.assertIn("does not constitute approval or authorization", dv)
+
     def test_request_contract_resource_is_static_and_read_only(self):
         before = self._persistent_state()
         resources = asyncio.run(self.server.list_resources())
@@ -315,6 +349,8 @@ class MCPServerTests(unittest.TestCase):
             "CHANGE_RELATIONSHIP",
             "REVOKE_RELATIONSHIP",
             "TRANSITION_ITEM",
+            "AnalyzeCoverageRequest",
+            "AnalyzeDependencyValidityRequest",
             "ForkTaskRequest",
             "Submit vs. Execute",
             "Idempotency",
@@ -372,6 +408,8 @@ class MCPServerTests(unittest.TestCase):
     def test_non_string_rejected_by_schema_without_gateway_call(self):
         bad_values = [123, {"a": 1}, ["x"], None, True]
         for tool_name, method in (
+            ("rsm_analyze_coverage", "analyze_coverage"),
+            ("rsm_analyze_dependency_validity", "analyze_dependency_validity"),
             ("rsm_analyze_item_graph", "analyze_item_graph"),
             ("rsm_create_task", "create_task"),
             ("rsm_fork_task", "fork_task"),
@@ -501,6 +539,8 @@ class MCPServerTests(unittest.TestCase):
         )
         tree = ast.parse(source.read_text(encoding="utf-8"))
         tool_names = {
+            "rsm_analyze_coverage",
+            "rsm_analyze_dependency_validity",
             "rsm_analyze_item_graph",
             "rsm_create_task",
             "rsm_fork_task",
@@ -533,6 +573,10 @@ class MCPServerTests(unittest.TestCase):
             self.assertIsInstance(call, ast.Call, node.name)
             self.assertIsInstance(call.func, ast.Attribute, node.name)
             expected = {
+                "rsm_analyze_coverage": "analyze_coverage",
+                "rsm_analyze_dependency_validity": (
+                    "analyze_dependency_validity"
+                ),
                 "rsm_analyze_item_graph": "analyze_item_graph",
                 "rsm_create_task": "create_task",
                 "rsm_fork_task": "fork_task",
@@ -1367,8 +1411,251 @@ class MCPServerTests(unittest.TestCase):
         self.assertEqual(result, captured["response"])
         self.assertTrue(result["executed"])
 
+    # -- rsm_analyze_coverage ----------------------------------------------
+
+    def _coverage_doc(self, **overrides) -> dict:
+        doc = {
+            "schema_version": 1,
+            "task_id": self.task_id,
+            "requirement_item_ids": [],
+            "verification_item_ids": [],
+            "relation_type": "DEPENDS_ON",
+        }
+        doc.update(overrides)
+        return doc
+
+    def _coverage_fixture(self):
+        req = self.rsm.add_item(
+            idempotency_key="cov-req", task_id=self.task_id,
+            item_type="FACT", content="req",
+        )
+        ver = self.rsm.add_item(
+            idempotency_key="cov-ver", task_id=self.task_id,
+            item_type="FACT", content="ver",
+        )
+        rel = self.rsm.create_relationship(
+            idempotency_key="cov-rel",
+            source_item_id=req["item_id"], target_item_id=ver["item_id"],
+            relation_type="DEPENDS_ON", reason="dep", actor="agent-1",
+        )
+        return req, ver, rel
+
+    def test_analyze_coverage_schema_has_single_request_argument(self):
+        tools = asyncio.run(self.server.list_tools())
+        tool = next(t for t in tools if t.name == "rsm_analyze_coverage")
+        schema = tool.inputSchema
+        self.assertEqual(schema["type"], "object")
+        self.assertEqual(schema.get("required"), ["request"])
+        self.assertEqual(set(schema["properties"]), {"request"})
+        self.assertEqual(schema["properties"]["request"]["type"], "string")
+
+    def test_analyze_coverage_success_response(self):
+        req, ver, rel = self._coverage_fixture()
+        doc = self._coverage_doc(
+            requirement_item_ids=[req["item_id"]],
+            verification_item_ids=[ver["item_id"]],
+        )
+        result = self._call(
+            "rsm_analyze_coverage", {"request": json.dumps(doc)}
+        )
+        self.assertEqual(result["kind"], "COVERAGE_ANALYSIS")
+        self.assertEqual(result["task_id"], self.task_id)
+        self.assertEqual(result["relation_type"], "DEPENDS_ON")
+        self.assertEqual(result["evaluated_at_sequence"],
+                         result["evaluated_at_sequence"])
+        self.assertEqual(result["covered_count"], 1)
+        self.assertEqual(result["uncovered_count"], 0)
+        entry = result["requirements"][0]
+        self.assertEqual(entry["requirement_item_id"], req["item_id"])
+        self.assertEqual(entry["status"], "COVERED")
+        self.assertEqual(
+            entry["links"][0]["relationship_id"], rel["relationship_id"]
+        )
+        self.assertNotIn("error", result)
+
+    def test_analyze_coverage_error_documents(self):
+        for raw in ("{broken", "[1,2]", '"text"'):
+            result = self._call("rsm_analyze_coverage", {"request": raw})
+            self.assertIn("error", result, raw)
+            self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+        # Fehlende Pflichtfelder.
+        result = self._call(
+            "rsm_analyze_coverage",
+            {"request": json.dumps({"schema_version": 1})},
+        )
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+        # Überlappende ID-Mengen → VALIDATION_ERROR.
+        req, ver, _ = self._coverage_fixture()
+        overlap = self._coverage_doc(
+            requirement_item_ids=[req["item_id"]],
+            verification_item_ids=[req["item_id"]],
+        )
+        result = self._call(
+            "rsm_analyze_coverage", {"request": json.dumps(overlap)}
+        )
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+        # Ungültiger Relationship-Typ.
+        bad_rel = self._coverage_doc(
+            requirement_item_ids=[req["item_id"]],
+            verification_item_ids=[ver["item_id"]],
+            relation_type="NOPE",
+        )
+        result = self._call(
+            "rsm_analyze_coverage", {"request": json.dumps(bad_rel)}
+        )
+        self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+        # Item-ID außerhalb der Task → ITEM_NOT_FOUND.
+        foreign = self._coverage_doc(
+            requirement_item_ids=["not-an-item"],
+            verification_item_ids=[ver["item_id"]],
+        )
+        result = self._call(
+            "rsm_analyze_coverage", {"request": json.dumps(foreign)}
+        )
+        self.assertEqual(result["error"]["code"], "ITEM_NOT_FOUND")
+        # Unbekannte Task → TASK_NOT_FOUND.
+        no_task = self._coverage_doc(
+            task_id="missing-task",
+            requirement_item_ids=[req["item_id"]],
+            verification_item_ids=[ver["item_id"]],
+        )
+        result = self._call(
+            "rsm_analyze_coverage", {"request": json.dumps(no_task)}
+        )
+        self.assertEqual(result["error"]["code"], "TASK_NOT_FOUND")
+
+    def test_analyze_coverage_result_identical_to_gateway(self):
+        req, ver, _ = self._coverage_fixture()
+        doc = self._coverage_doc(
+            requirement_item_ids=[req["item_id"]],
+            verification_item_ids=[ver["item_id"]],
+        )
+        direct = self.gw.analyze_coverage(json.dumps(doc))
+        via_mcp = self._call(
+            "rsm_analyze_coverage", {"request": json.dumps(doc)}
+        )
+        self.assertEqual(via_mcp, direct)
+
+    def test_analyze_coverage_read_only(self):
+        req, ver, _ = self._coverage_fixture()
+        before = self._persistent_state()
+        doc = self._coverage_doc(
+            requirement_item_ids=[req["item_id"]],
+            verification_item_ids=[ver["item_id"]],
+        )
+        self._call("rsm_analyze_coverage", {"request": json.dumps(doc)})
+        self._call("rsm_analyze_coverage", {"request": "{broken"})
+        self.assertEqual(self._persistent_state(), before)
+
+    # -- rsm_analyze_dependency_validity -----------------------------------
+
+    def _validity_doc(self, **overrides) -> dict:
+        doc = {"schema_version": 1, "task_id": self.task_id}
+        doc.update(overrides)
+        return doc
+
+    def _validity_fixture(self):
+        decision = self.rsm.add_item(
+            idempotency_key="dv-dec", task_id=self.task_id,
+            item_type="DECISION", content="decision",
+        )
+        prereq = self.rsm.add_item(
+            idempotency_key="dv-pre", task_id=self.task_id,
+            item_type="FACT", content="prereq",
+        )
+        rel = self.rsm.create_relationship(
+            idempotency_key="dv-rel",
+            source_item_id=decision["item_id"],
+            target_item_id=prereq["item_id"],
+            relation_type="REQUIRES", reason="req", actor="agent-1",
+        )
+        return decision, prereq, rel
+
+    def test_analyze_dependency_validity_schema_single_request(self):
+        tools = asyncio.run(self.server.list_tools())
+        tool = next(
+            t for t in tools if t.name == "rsm_analyze_dependency_validity"
+        )
+        schema = tool.inputSchema
+        self.assertEqual(schema["type"], "object")
+        self.assertEqual(schema.get("required"), ["request"])
+        self.assertEqual(set(schema["properties"]), {"request"})
+        self.assertEqual(schema["properties"]["request"]["type"], "string")
+
+    def test_analyze_dependency_validity_success_response(self):
+        decision, prereq, rel = self._validity_fixture()
+        result = self._call(
+            "rsm_analyze_dependency_validity",
+            {"request": json.dumps(self._validity_doc())},
+        )
+        self.assertEqual(result["kind"], "DEPENDENCY_VALIDITY_ANALYSIS")
+        self.assertEqual(result["task_id"], self.task_id)
+        self.assertEqual(result["relation_type"], "REQUIRES")
+        self.assertEqual(result["decision_count"], 1)
+        self.assertEqual(
+            result["state_counts"]["ALL_PREREQUISITES_ACTIVE"], 1
+        )
+        row = result["decisions"][0]
+        self.assertEqual(row["decision_item_id"], decision["item_id"])
+        self.assertEqual(row["state"], "ALL_PREREQUISITES_ACTIVE")
+        p = row["prerequisites"][0]
+        self.assertEqual(p["relationship_id"], rel["relationship_id"])
+        self.assertEqual(p["prerequisite_item_id"], prereq["item_id"])
+        self.assertEqual(p["prerequisite_status"], "ACTIVE")
+        self.assertIsNone(p["finding"])
+        self.assertNotIn("error", result)
+
+    def test_analyze_dependency_validity_error_documents(self):
+        for raw in ("{broken", "[1,2]", '"text"'):
+            result = self._call(
+                "rsm_analyze_dependency_validity", {"request": raw}
+            )
+            self.assertIn("error", result, raw)
+            self.assertEqual(result["error"]["code"], "VALIDATION_ERROR")
+        # Fehlende Pflichtfelder / unbekannte Felder.
+        for doc in (
+            {"task_id": self.task_id},
+            {"schema_version": 1},
+            {"schema_version": 1, "task_id": self.task_id, "x": 1},
+        ):
+            result = self._call(
+                "rsm_analyze_dependency_validity",
+                {"request": json.dumps(doc)},
+            )
+            self.assertIn("error", result, doc)
+        # Unbekannte Task → TASK_NOT_FOUND.
+        result = self._call(
+            "rsm_analyze_dependency_validity",
+            {"request": json.dumps(self._validity_doc(task_id="nope"))},
+        )
+        self.assertEqual(result["error"]["code"], "TASK_NOT_FOUND")
+
+    def test_analyze_dependency_validity_result_identical_to_gateway(self):
+        self._validity_fixture()
+        doc = self._validity_doc()
+        direct = self.gw.analyze_dependency_validity(json.dumps(doc))
+        via_mcp = self._call(
+            "rsm_analyze_dependency_validity",
+            {"request": json.dumps(doc)},
+        )
+        self.assertEqual(via_mcp, direct)
+
+    def test_analyze_dependency_validity_read_only(self):
+        self._validity_fixture()
+        before = self._persistent_state()
+        self._call(
+            "rsm_analyze_dependency_validity",
+            {"request": json.dumps(self._validity_doc())},
+        )
+        self._call(
+            "rsm_analyze_dependency_validity", {"request": "{broken"}
+        )
+        self.assertEqual(self._persistent_state(), before)
+
     def test_all_tools_share_single_gateway_instance(self):
         names = [
+            "rsm_analyze_coverage",
+            "rsm_analyze_dependency_validity",
             "rsm_analyze_item_graph",
             "rsm_create_task",
             "rsm_fork_task",
@@ -1554,6 +1841,8 @@ class MCPStdioIntegrationTests(unittest.TestCase):
             self.assertEqual(
                 sorted(tool.name for tool in tools.tools),
                 [
+                    "rsm_analyze_coverage",
+                    "rsm_analyze_dependency_validity",
                     "rsm_analyze_item_graph",
                     "rsm_create_task",
                     "rsm_execute_change_request",
@@ -1620,6 +1909,8 @@ class MCPStdioIntegrationTests(unittest.TestCase):
             self.assertEqual(
                 names,
                 [
+                    "rsm_analyze_coverage",
+                    "rsm_analyze_dependency_validity",
                     "rsm_analyze_item_graph",
                     "rsm_create_task",
                     "rsm_execute_change_request",

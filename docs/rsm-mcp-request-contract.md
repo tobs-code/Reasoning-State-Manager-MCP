@@ -1,6 +1,6 @@
 # RSM MCP Request Contract
 
-**Authoritative wire contract for the eight MCP tools.** This document describes
+**Authoritative wire contract for the ten MCP tools.** This document describes
 exactly what an MCP client must send so that requests are accepted without
 trial-and-error probing of validation errors. It was verified against the
 implementation (`rsm/agent.py`, `rsm/core.py`, `rsm/models.py`,
@@ -436,7 +436,7 @@ structural consistency check (`APPROVED_CONSISTENT` — **not** authorization).
 
 **Availability boundary (normative):**
 
-- No MCP tool produces `ActionProposal` or `Approval` documents. The eight
+- No MCP tool produces `ActionProposal` or `Approval` documents. The ten
   tools expose validation and execution only; proposal generation and the
   approval decision live outside this interface (policy/simulation flow, or
   an external human/trusted process).
@@ -582,7 +582,7 @@ Success response:
   execution.
 - Relevant error codes: `TASK_NOT_FOUND` (unknown task),
   `INTEGRITY_VIOLATION` (any detected inconsistency), plus the generic
-  request/storage codes in §13.
+  request/storage codes in §15.
 
 ## 10. `rsm_list_tasks` — ListTasksRequest
 
@@ -670,7 +670,7 @@ Field semantics:
   `next_cursor: null`.
 - Relevant error codes: `VALIDATION_ERROR`, `UNKNOWN_FIELD`,
   `UNSUPPORTED_SCHEMA_VERSION`, `REQUEST_TOO_LARGE`, plus the generic
-  storage codes in §13. `TASK_NOT_FOUND` is **not** reachable — the tool
+  storage codes in §15. `TASK_NOT_FOUND` is **not** reachable — the tool
   never resolves a single task.
 
 ## 11. `rsm_analyze_item_graph` — AnalyzeItemGraphRequest
@@ -806,7 +806,102 @@ endpoints, inconsistent revocation fields, cross-task relationship
 rows), `STORAGE_BUSY`/`STORAGE_ERROR`, `INTERNAL_ERROR`. `CONTEXT_TOO_LARGE`
 is **not** reachable (no context document is built).
 
-## 12. `rsm_fork_task` — ForkTaskRequest
+## 12. `rsm_analyze_coverage` — AnalyzeCoverageRequest
+
+Read-only structural coverage analysis between explicitly caller-selected
+items. Never mutates, writes no events, records no idempotency entries.
+
+| Field | Required | Type | Constraints | Description |
+|---|---|---|---|---|
+| `schema_version` | yes | int | must be `1` | Contract version |
+| `task_id` | yes | str | non-empty | Task to analyze |
+| `requirement_item_ids` | yes | list[str] | non-empty, no duplicates, non-empty strings | Items treated as requirements |
+| `verification_item_ids` | yes | list[str] | non-empty, no duplicates, non-empty strings; disjoint from `requirement_item_ids` | Items treated as verifications |
+| `relation_type` | yes | str | one of `RELATES_TO`, `DEPENDS_ON`, `REQUIRES`, `CONTRADICTS` | Relationship type to evaluate — no default |
+
+No other fields are allowed.
+
+```json
+{"schema_version": 1, "task_id": "<task_id>", "requirement_item_ids": ["<item_id>"], "verification_item_ids": ["<item_id>"], "relation_type": "DEPENDS_ON"}
+```
+
+Semantics:
+
+- The caller alone determines which items are requirements and which are
+  verifications; the tool performs no role inference and no item-status
+  interpretation.
+- Only **direct ACTIVE** relationships of the selected `relation_type`
+  count. REVOKED relationships are invisible. Relationship direction is
+  ignored for coverage assignment (`source_item_id`/`target_item_id` are
+  reported verbatim). No transitive coverage is derived.
+- `COVERED`/`UNCOVERED` refer exclusively to the supplied ID sets and the
+  chosen type — `UNCOVERED` makes no claim about unselected items or
+  other relationship types. Coverage is structural only: it asserts
+  nothing about truth, quality, test success, or requirement fulfillment.
+
+Response: `schema_version`, `kind: "COVERAGE_ANALYSIS"`, `task_id`,
+`relation_type`, `verification_item_ids`, `evaluated_at_sequence` (task
+watermark of the same read snapshot), `requirements` entries
+(`requirement_item_id`, `status` ∈ `COVERED`/`UNCOVERED`, `links` with
+`relationship_id`, `verification_item_id`, `source_item_id`,
+`target_item_id`), `covered_count`/`uncovered_count`,
+`consistency: "single_read_snapshot"`, `contract_versions`
+(`coverage_analysis: 1`), `trust`, `limitations`.
+
+Relevant error codes: `VALIDATION_ERROR` (malformed fields, overlapping
+ID sets, invalid `relation_type`), `UNKNOWN_FIELD`,
+`UNSUPPORTED_SCHEMA_VERSION`, `TASK_NOT_FOUND`, `ITEM_NOT_FOUND` (a
+supplied ID is not an item of the task), `INTEGRITY_VIOLATION`,
+`STORAGE_BUSY`, `STORAGE_ERROR`, `INTERNAL_ERROR` — see §15.
+
+## 13. `rsm_analyze_dependency_validity` — AnalyzeDependencyValidityRequest
+
+Read-only status evaluation of direct active `REQUIRES` prerequisites of
+`DECISION` items. Never mutates, writes no events, records no
+idempotency entries.
+
+| Field | Required | Type | Constraints | Description |
+|---|---|---|---|---|
+| `schema_version` | yes | int | must be `1` | Contract version |
+| `task_id` | yes | str | non-empty | Task to analyze |
+
+No other fields are allowed.
+
+```json
+{"schema_version": 1, "task_id": "<task_id>"}
+```
+
+Semantics:
+
+- Every `DECISION` item of the task is examined; only **direct ACTIVE**
+  `REQUIRES` relationships with the decision as source
+  (decision → prerequisite) are considered. `DEPENDS_ON`, other
+  relationship types and REVOKED relationships are ignored. No transitive
+  analysis, no status cascade, no mutation.
+- Each decision reports exactly one structural `state`:
+  `NO_ACTIVE_PREREQUISITES`, `ALL_PREREQUISITES_ACTIVE`, or
+  `HAS_NON_ACTIVE_PREREQUISITE` — plus `decision_status` and
+  `prerequisites` entries (`relationship_id`, `prerequisite_item_id`,
+  `prerequisite_status`, `finding` ∈
+  `DECISION_HAS_NON_ACTIVE_PREREQUISITE`/`null`).
+- `prerequisite_status` is the exact item status, reported verbatim. A
+  non-`ACTIVE` status such as `CONFIRMED` or `UNDER_REVIEW` is a
+  structural fact — **not** automatically invalid, rejected or wrong.
+  The analysis performs no semantic evaluation.
+
+Response: `schema_version`, `kind: "DEPENDENCY_VALIDITY_ANALYSIS"`,
+`task_id`, `relation_type` (`REQUIRES`), `evaluated_at_sequence`,
+`decisions` (sorted by `decision_item_id`; prerequisites sorted by
+`(prerequisite_item_id, relationship_id)`), `decision_count`,
+`state_counts` (per-state decision counts), `consistency:
+"single_read_snapshot"`, `contract_versions`
+(`dependency_validity_analysis: 1`), `trust`, `limitations`.
+
+Relevant error codes: `VALIDATION_ERROR`, `UNKNOWN_FIELD`,
+`UNSUPPORTED_SCHEMA_VERSION`, `TASK_NOT_FOUND`, `INTEGRITY_VIOLATION`,
+`STORAGE_BUSY`, `STORAGE_ERROR`, `INTERNAL_ERROR` — see §15.
+
+## 14. `rsm_fork_task` — ForkTaskRequest
 
 Creates a new, independent task forked from the complete reconstructed state
 of an existing source task. This is a persistent mutation — not a
@@ -876,9 +971,9 @@ Relevant error codes: `VALIDATION_ERROR` (malformed fields, bad watermark),
 `UNKNOWN_FIELD`, `UNSUPPORTED_SCHEMA_VERSION`, `TASK_NOT_FOUND` (unknown
 `source_task_id`), `IDEMPOTENCY_CONFLICT`, `COMMIT_OUTCOME_UNKNOWN`,
 `POST_COMMIT_RESULT_UNAVAILABLE`, `INTEGRITY_VIOLATION`, `STORAGE_BUSY`,
-`STORAGE_ERROR`, `INTERNAL_ERROR` — see §13.
+`STORAGE_ERROR`, `INTERNAL_ERROR` — see §15.
 
-## 13. Error codes (structured, inside the response — not transport errors)
+## 15. Error codes (structured, inside the response — not transport errors)
 
 | Code | Meaning |
 |---|---|

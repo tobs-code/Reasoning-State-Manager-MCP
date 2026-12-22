@@ -6,7 +6,8 @@ zurück. `rsm_create_task` ist die einzige Gateway-Operation ohne
 ChangeRequest-Vertrag; alle anderen Tools bilden den bestehenden
 Context-/ChangeRequest-Pfad oder read-only Diagnoseoperationen ab
 (`rsm_verify_replay`, `rsm_list_tasks`, `rsm_analyze_item_graph`,
-Phase 10). Keine Fachlogik, keine Storage-Zugriffe,
+`rsm_analyze_coverage`, `rsm_analyze_dependency_validity`, Phase 10+).
+Keine Fachlogik, keine Storage-Zugriffe,
 keine Zustandsänderungen.
 
 Sicherheitsgrenze: stdio ist der einzige implementierte Transport. Er
@@ -74,7 +75,7 @@ def build_server(
         name="rsm-request-contract",
         title="RSM MCP Request Contract",
         description=(
-            "Complete request and response contract for the eight RSM MCP "
+            "Complete request and response contract for the ten RSM MCP "
             "tools, including request schemas, JSON examples, idempotency, "
             "submit/execute semantics, and error codes."
         ),
@@ -340,6 +341,99 @@ def build_server(
         not constitute approval or authorization.
         """
         return gateway.analyze_item_graph(request)
+
+    @server.tool()
+    def rsm_analyze_coverage(request: str) -> dict:
+        """Analyzes structural coverage between caller-selected items — read-only.
+
+        `request` is a JSON-serialized AnalyzeCoverageRequest document —
+        a single JSON object with `schema_version` (must be 1), `task_id`,
+        `requirement_item_ids` and `verification_item_ids` (non-empty
+        lists of non-empty strings without duplicates; the two sets must
+        be disjoint) and `relation_type` (one of `RELATES_TO`,
+        `DEPENDS_ON`, `REQUIRES`, `CONTRADICTS` — no default). Duplicate
+        keys, NaN/Infinity, and non-object roots are rejected.
+
+        The caller alone determines which items are requirements and
+        which are verifications, and which relationship type is
+        evaluated — the tool performs no role inference. Only direct
+        ACTIVE relationships of the selected type count: REVOKED
+        relationships are invisible, relationship direction is ignored
+        for coverage assignment (reported verbatim), and no transitive
+        coverage is derived. `COVERED`/`UNCOVERED` refer exclusively to
+        the supplied ID sets and the chosen type — `UNCOVERED` makes no
+        claim about unselected items.
+
+        The response reports `kind: "COVERAGE_ANALYSIS"`, `task_id`,
+        `relation_type`, `verification_item_ids`,
+        `evaluated_at_sequence` (the task watermark of the same read
+        snapshot), `requirements` entries (`requirement_item_id`,
+        `status`, `links` with `relationship_id`,
+        `verification_item_id`, `source_item_id`, `target_item_id`),
+        `covered_count`/`uncovered_count`, `consistency:
+        "single_read_snapshot"`, `contract_versions`, a `trust` block,
+        and `limitations`.
+
+        This is structural analysis only: it makes no statement about
+        truth, quality, test success, requirement fulfillment or item
+        status. Read-only: a successful call never mutates tasks, items,
+        evidence, relationships, events or idempotency records, and
+        writes no events. This analysis is not an approval, not a
+        transition prerequisite, and not an execution; it does not
+        constitute approval or authorization.
+
+        The complete request and response contract is available as the
+        read-only MCP resource `rsm://docs/request-contract/v1`. Read it
+        before constructing unfamiliar requests. Reading the resource does
+        not constitute approval or authorization.
+        """
+        return gateway.analyze_coverage(request)
+
+    @server.tool()
+    def rsm_analyze_dependency_validity(request: str) -> dict:
+        """Evaluates decision prerequisites — read-only.
+
+        `request` is a JSON-serialized
+        AnalyzeDependencyValidityRequest document — a single JSON object
+        with `schema_version` (must be 1) and `task_id` (non-empty
+        string). No other fields are allowed. Duplicate keys,
+        NaN/Infinity, and non-object roots are rejected.
+
+        The analysis examines every DECISION item of the task and only
+        direct ACTIVE `REQUIRES` relationships with the decision as
+        source (decision → prerequisite). DEPENDS_ON, other relationship
+        types and REVOKED relationships are ignored; there is no
+        transitive analysis. Each decision reports one of three
+        structural states: `NO_ACTIVE_PREREQUISITES`,
+        `ALL_PREREQUISITES_ACTIVE`, or `HAS_NON_ACTIVE_PREREQUISITE`,
+        plus each prerequisite's `relationship_id`,
+        `prerequisite_item_id`, the exact `prerequisite_status`, and a
+        `finding` (`DECISION_HAS_NON_ACTIVE_PREREQUISITE` or null).
+
+        `prerequisite_status` is reported verbatim: a non-ACTIVE status
+        such as CONFIRMED or UNDER_REVIEW is a structural fact — it is
+        NOT automatically invalid, rejected or wrong, and the decision
+        status itself is never altered. No automatic status change, no
+        cascade, no execution.
+
+        The response reports `kind: "DEPENDENCY_VALIDITY_ANALYSIS"`,
+        `task_id`, `relation_type` (`REQUIRES`),
+        `evaluated_at_sequence` (the task watermark of the same read
+        snapshot), `decisions`, `decision_count`, per-state
+        `state_counts`, `consistency: "single_read_snapshot"`,
+        `contract_versions`, a `trust` block, and `limitations`.
+        Read-only: a successful call never mutates tasks, items,
+        evidence, relationships, events or idempotency records, and
+        writes no events. This analysis is not an approval, not a
+        transition prerequisite, and not an execution; it does not
+        constitute approval or authorization.
+
+        The complete request and response contract is available as the
+        read-only MCP resource `rsm://docs/request-contract/v1`. Read it
+        before constructing unfamiliar requests. Reading the resource does
+        not constitute approval or authorization.
+        """
+        return gateway.analyze_dependency_validity(request)
 
     @server.tool()
     def rsm_submit_change_request(request: str) -> dict:

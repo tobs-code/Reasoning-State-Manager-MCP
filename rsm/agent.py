@@ -58,6 +58,7 @@ from rsm.models import (
     ContextEvent,
     ContextObject,
     CoverageStatus,
+    DecisionDependencyState,
     HistoricalContextObject,
     ItemStatus,
     ItemType,
@@ -317,6 +318,17 @@ _ANALYZE_COVERAGE_REQUEST_FIELDS = {
 }
 _COVERAGE_ANALYSIS_CONTRACT_VERSIONS = {"coverage_analysis": 1}
 
+# AnalyzeDependencyValidityRequest (docs/rsm-dependency-validity-spec.md):
+# read-only Statusauswertung aktiver direkter REQUIRES-Voraussetzungen
+# von DECISION-Items. Es gibt nur ``task_id`` — keine Caller-IDs.
+_DEPENDENCY_VALIDITY_REQUEST_FIELDS = {
+    "schema_version",
+    "task_id",
+}
+_DEPENDENCY_VALIDITY_CONTRACT_VERSIONS = {
+    "dependency_validity_analysis": 1,
+}
+
 _VALIDATION_CONTRACT_VERSIONS = {
     "context_document": 1,
     "change_request": 1,
@@ -562,6 +574,22 @@ class AgentGateway:
     def analyze_coverage(self, request: Mapping | str | bytes) -> dict[str, Any]:
         try:
             return self._analyze_coverage(request)
+        except _Reject as exc:
+            return _error_document(exc.code, str(exc), exc.details)
+        except RequestTooLarge as exc:
+            return _error_document("REQUEST_TOO_LARGE", str(exc))
+        except ContextTooLarge as exc:
+            return _error_document("CONTEXT_TOO_LARGE", str(exc))
+        except ValidationError as exc:
+            return _error_document("VALIDATION_ERROR", str(exc))
+        except Exception:
+            return _error_document(
+                "INTERNAL_ERROR", "internal error", {"internal": True}
+            )
+
+    def analyze_dependency_validity(self, request: Mapping | str | bytes) -> dict[str, Any]:
+        try:
+            return self._analyze_dependency_validity(request)
         except _Reject as exc:
             return _error_document(exc.code, str(exc), exc.details)
         except RequestTooLarge as exc:
@@ -1135,6 +1163,104 @@ class AgentGateway:
                 "success, requirement fulfillment, verification quality, "
                 "truth, or any item-status interpretation",
                 "No transitive coverage is derived",
+            ],
+        }
+
+    # ------------------------------------------------------------------
+    # analyze_dependency_validity (rein lesend)
+    # ------------------------------------------------------------------
+
+    def _analyze_dependency_validity(self, request: Mapping | str | bytes) -> dict[str, Any]:
+        document_in = self._parse_input(request)
+        req = self._validate_dependency_validity_request(document_in)
+        try:
+            report = self._manager.analyze_dependency_validity(
+                task_id=req["task_id"]
+            )
+        except Exception as exc:
+            raise _map_storage_error(exc) from exc
+        return self._dependency_validity_document(req, report)
+
+    def _validate_dependency_validity_request(
+        self, doc: dict[str, Any]
+    ) -> dict[str, Any]:
+        _check_fields(
+            doc,
+            _DEPENDENCY_VALIDITY_REQUEST_FIELDS,
+            "analyze_dependency_validity request",
+        )
+        schema_version = _require_int(doc, "schema_version")
+        if schema_version != 1:
+            raise _Reject(
+                "UNSUPPORTED_SCHEMA_VERSION", "unsupported schema_version"
+            )
+        task_id = _require_id(doc, "task_id")
+        return {"task_id": task_id}
+
+    def _dependency_validity_document(
+        self, req: dict[str, Any], report: Any
+    ) -> dict[str, Any]:
+        decisions = []
+        state_counts = {
+            state.value: 0 for state in DecisionDependencyState
+        }
+        for entry in report.decisions:
+            prerequisites = [
+                {
+                    "relationship_id": assessment.relationship_id,
+                    "prerequisite_item_id": assessment.prerequisite_item_id,
+                    "prerequisite_status": (
+                        assessment.prerequisite_status.value
+                    ),
+                    "finding": assessment.finding,
+                }
+                for assessment in entry.prerequisites
+            ]
+            state_counts[entry.state.value] += 1
+            decisions.append(
+                {
+                    "decision_item_id": entry.decision_item_id,
+                    "decision_status": entry.decision_status.value,
+                    "state": entry.state.value,
+                    "prerequisites": prerequisites,
+                }
+            )
+        return {
+            "schema_version": 1,
+            "kind": "DEPENDENCY_VALIDITY_ANALYSIS",
+            "task_id": req["task_id"],
+            "relation_type": report.relation_type.value,
+            "evaluated_at_sequence": report.evaluated_at_sequence,
+            "decisions": decisions,
+            "decision_count": len(decisions),
+            "state_counts": state_counts,
+            "consistency": "single_read_snapshot",
+            "contract_versions": dict(
+                _DEPENDENCY_VALIDITY_CONTRACT_VERSIONS
+            ),
+            "trust": {
+                "state_origin": "RSM_PROJECTION",
+                "content_trust": "NO_AGENT_CONTENT",
+                "note": (
+                    "results contain RSM projection identifiers, exact "
+                    "item statuses and structural states only — no item "
+                    "content, evidence, metadata, or agent-supplied text"
+                ),
+            },
+            "limitations": [
+                "Only DECISION items are evaluated; prerequisites are "
+                "direct ACTIVE REQUIRES relationships with the decision "
+                "as source — DEPENDS_ON, other relation types and "
+                "REVOKED relationships are ignored",
+                "prerequisite_status is reported verbatim; a non-ACTIVE "
+                "status (e.g. CONFIRMED or UNDER_REVIEW) is a structural "
+                "fact, not a rejection, invalidity or correctness "
+                "judgment",
+                "state is structural only "
+                "(NO_ACTIVE_PREREQUISITES / "
+                "ALL_PREREQUISITES_ACTIVE / "
+                "HAS_NON_ACTIVE_PREREQUISITE) — no transitive analysis, "
+                "no status cascade and no mutation",
             ],
         }
 
